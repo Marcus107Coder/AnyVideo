@@ -195,42 +195,184 @@ fun analyzeMkvSeek(context: Context, uri: Uri): SeekAnalysis {
 
 fun findSeekFix(context: Context, uri: Uri): List<Patch> = analyzeMkvSeek(context, uri).patches
 
+class HdrBitstreamInfo(
+    val type: String, // "HDR10" or "HLG"
+    val staticInfo: ByteArray?,
+    val summary: String
+)
+
+private fun splitHevcNalUnits(raw: ByteArray): List<ByteArray> {
+    val nals = mutableListOf<ByteArray>()
+    // 1. Try Annex-B start codes (00 00 01 or 00 00 00 01)
+    var i = 0
+    val starts = mutableListOf<Int>()
+    while (i + 3 < raw.size) {
+        if (raw[i].toInt() == 0 && raw[i + 1].toInt() == 0) {
+            if (raw[i + 2].toInt() == 1) {
+                starts += i + 3
+                i += 3
+                continue
+            } else if (i + 4 < raw.size && raw[i + 2].toInt() == 0 && raw[i + 3].toInt() == 1) {
+                starts += i + 4
+                i += 4
+                continue
+            }
+        }
+        i++
+    }
+    if (starts.isNotEmpty()) {
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            var e = if (idx + 1 < starts.size) starts[idx + 1] - 3 else raw.size
+            while (e > s && raw[e - 1].toInt() == 0) e--
+            if (e > s) nals += raw.copyOfRange(s, e)
+        }
+        return nals
+    }
+    // 2. Fallback: parse hvcC header (version=1, 22 bytes header + arrays)
+    if (raw.size > 23 && raw[0].toInt() == 1) {
+        try {
+            val numArrays = raw[22].toInt() and 0xFF
+            var p = 23
+            for (a in 0 until numArrays) {
+                if (p + 3 > raw.size) break
+                val count = ((raw[p + 1].toInt() and 0xFF) shl 8) or (raw[p + 2].toInt() and 0xFF)
+                p += 3
+                for (n in 0 until count) {
+                    if (p + 2 > raw.size) break
+                    val len = ((raw[p].toInt() and 0xFF) shl 8) or (raw[p + 1].toInt() and 0xFF)
+                    p += 2
+                    if (len > 0 && p + len <= raw.size) nals += raw.copyOfRange(p, p + len)
+                    p += len
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+    return nals
+}
+
+private fun unescapeRbsp(nal: ByteArray, start: Int = 0): ByteArray {
+    val rbsp = ByteArray((nal.size - start).coerceAtLeast(0))
+    var outLen = 0
+    var zeros = 0
+    for (i in start until nal.size) {
+        val b = nal[i].toInt() and 0xFF
+        if (zeros >= 2 && b == 3) {
+            zeros = 0
+            continue
+        }
+        rbsp[outLen++] = b.toByte()
+        zeros = if (b == 0) zeros + 1 else 0
+    }
+    return rbsp.copyOf(outLen)
+}
+
 /**
- * Inspects HEVC `hvcC` initialization data (SPS VUI) for HDR10 (BT.2020/PQ) or HLG (BT.2020/HLG),
- * covering MKV remuxes like UHD Blu-rays whose container header omits the Matroska Colour element.
+ * Inspects HEVC `hvcC` / Annex-B initialization data (SPS VUI + PREFIX_SEI 137/144)
+ * for HDR10/HLG and optional CTA-861.3 static mastering metadata.
  */
-fun detectHdrFromHevcInitData(initData: List<ByteArray>): String? {
+fun extractHdrInfoFromHevcInitData(initData: List<ByteArray>): HdrBitstreamInfo? {
     return try {
-        // Works for BOTH hvcC (Matroska CodecPrivate) and Annex-B (00 00 00 01 ...) buffers produced by Media3
+        var hdrType: String? = null
+        val cta861 = ByteArray(25)
+        var hasMastering = false
+        var hasCll = false
+        var maxLumNits = 0
+        var maxCll = 0
+        var maxFall = 0
+
         for (raw in initData) {
             if (raw.size < 16) continue
-            val rbsp = ByteArray(raw.size)
-            var outLen = 0
-            var zeros = 0
-            for (i in raw.indices) {
-                val b = raw[i].toInt() and 0xFF
-                if (zeros >= 2 && b == 3) {
-                    zeros = 0
-                    continue
-                }
-                rbsp[outLen++] = b.toByte()
-                zeros = if (b == 0) zeros + 1 else 0
-            }
-            val sb = StringBuilder(outLen * 8)
-            for (i in 0 until outLen) {
-                val v = rbsp[i].toInt() and 0xFF
+            val rbsp = unescapeRbsp(raw)
+            val sb = StringBuilder(rbsp.size * 8)
+            for (b in rbsp) {
+                val v = b.toInt() and 0xFF
                 for (bit in 7 downTo 0) sb.append(if ((v ushr bit) and 1 == 1) '1' else '0')
             }
             val bits = sb.toString()
-            // Match colour_description_present_flag=1 followed by BT.2020/PQ/BT.2020nc or BT.2020/HLG/BT.2020nc
-            if (bits.contains("1000010010001000000001001")) return "HDR10"
-            if (bits.contains("1000010010001001000001001")) return "HLG"
+            if (hdrType == null) {
+                if (bits.contains("1000010010001000000001001")) hdrType = "HDR10"
+                else if (bits.contains("1000010010001001000001001")) hdrType = "HLG"
+            }
+
+            // Parse SEI NAL units (nal_unit_type 39 = PREFIX_SEI_NUT, 40 = SUFFIX_SEI_NUT)
+            for (nal in splitHevcNalUnits(raw)) {
+                if (nal.size < 4) continue
+                val nalType = (nal[0].toInt() ushr 1) and 0x3F
+                if (nalType != 39 && nalType != 40) continue
+                val payload = unescapeRbsp(nal, 2)
+                var p = 0
+                while (p < payload.size - 1) {
+                    if (payload[p].toInt() == 0x80) break // rbsp trailing bits
+                    var pType = 0
+                    while (p < payload.size && (payload[p].toInt() and 0xFF) == 0xFF) { pType += 255; p++ }
+                    if (p >= payload.size) break
+                    pType += payload[p++].toInt() and 0xFF
+
+                    var pSize = 0
+                    while (p < payload.size && (payload[p].toInt() and 0xFF) == 0xFF) { pSize += 255; p++ }
+                    if (p >= payload.size) break
+                    pSize += payload[p++].toInt() and 0xFF
+                    if (p + pSize > payload.size) break
+
+                    if (pType == 137 && pSize >= 24) {
+                        // mastering_display_colour_volume (G, B, R, White, maxLum, minLum in 0.0001)
+                        fun u16(off: Int) = ((payload[off].toInt() and 0xFF) shl 8) or (payload[off + 1].toInt() and 0xFF)
+                        fun putLe16(dst: Int, v: Int) {
+                            cta861[dst] = (v and 0xFF).toByte()
+                            cta861[dst + 1] = ((v ushr 8) and 0xFF).toByte()
+                        }
+                        // CTA-861.3 Type 1 expects R, G, B (or device order); H.265 stores G(0), B(1), R(2)
+                        putLe16(1, u16(p + 8)); putLe16(3, u16(p + 10))   // Rx, Ry
+                        putLe16(5, u16(p + 0)); putLe16(7, u16(p + 2))    // Gx, Gy
+                        putLe16(9, u16(p + 4)); putLe16(11, u16(p + 6))   // Bx, By
+                        putLe16(13, u16(p + 12)); putLe16(15, u16(p + 14)) // Wx, Wy
+                        val maxLum = ((payload[p + 16].toLong() and 0xFF) shl 24) or
+                            ((payload[p + 17].toLong() and 0xFF) shl 16) or
+                            ((payload[p + 18].toLong() and 0xFF) shl 8) or
+                            (payload[p + 19].toLong() and 0xFF)
+                        val minLum = ((payload[p + 20].toLong() and 0xFF) shl 24) or
+                            ((payload[p + 21].toLong() and 0xFF) shl 16) or
+                            ((payload[p + 22].toLong() and 0xFF) shl 8) or
+                            (payload[p + 23].toLong() and 0xFF)
+                        maxLumNits = (maxLum / 10_000L).toInt().coerceIn(0, 65535)
+                        val minTenthsMs = minLum.toInt().coerceIn(0, 65535)
+                        putLe16(17, maxLumNits)
+                        putLe16(19, minTenthsMs)
+                        hasMastering = true
+                    } else if (pType == 144 && pSize >= 4) {
+                        maxCll = ((payload[p].toInt() and 0xFF) shl 8) or (payload[p + 1].toInt() and 0xFF)
+                        maxFall = ((payload[p + 2].toInt() and 0xFF) shl 8) or (payload[p + 3].toInt() and 0xFF)
+                        cta861[21] = (maxCll and 0xFF).toByte()
+                        cta861[22] = ((maxCll ushr 8) and 0xFF).toByte()
+                        cta861[23] = (maxFall and 0xFF).toByte()
+                        cta861[24] = ((maxFall ushr 8) and 0xFF).toByte()
+                        hasCll = true
+                    }
+                    p += pSize
+                }
+            }
         }
-        null
+        if (hdrType == null) return null
+        val summary = buildString {
+            append(hdrType)
+            if (hasMastering) append(" master=${maxLumNits}nits")
+            if (hasCll) append(" MaxCLL=$maxCll/$maxFall")
+            if (!hasMastering && !hasCll) append(" no-SEI")
+        }
+        HdrBitstreamInfo(
+            type = hdrType,
+            staticInfo = if (hasMastering || hasCll) cta861 else null,
+            summary = summary
+        )
     } catch (_: Exception) {
         null
     }
 }
+
+fun detectHdrFromHevcInitData(initData: List<ByteArray>): String? =
+    extractHdrInfoFromHevcInitData(initData)?.type
 
 @OptIn(UnstableApi::class)
 class PatchedDataSource(private val up: DataSource, private val patches: List<Patch>) : DataSource {

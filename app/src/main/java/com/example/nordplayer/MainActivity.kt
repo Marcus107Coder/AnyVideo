@@ -84,15 +84,21 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DecoderCounters
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.DefaultMediaCodecAdapterFactory
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
+import java.nio.ByteBuffer
+import java.util.ArrayList
 import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -100,6 +106,7 @@ import kotlin.math.roundToInt
 
 private const val TAG = "AnyVideo"
 private const val PIP_ACTION = "com.example.nordplayer.PIP"
+private const val MSG_RELEASE_VIDEO_CODEC = 10001
 private val ACCENT = Color.rgb(255, 179, 0)
 
 @OptIn(UnstableApi::class)
@@ -217,9 +224,47 @@ class MainActivity : ComponentActivity() {
     private var hdrAvailable = false
     private var hdrModeEnabled = true
     private var streamDetectedHdr: String? = null
+    private var streamHdrInfo: HdrBitstreamInfo? = null
+    private var videoRendererRef: HdrVideoRenderer? = null
+    private var hdrTimingPending = false
+    private var hdrSwitchStartMs = 0L
+    private var hdrStageReleaseMs = -1L
+    private var hdrStageConfigMs = -1L
+    private var hdrStageDecoderInitMs = -1L
     private var av1WarnedUri: Uri? = null
     private val hasHwAv1 by lazy { hasHardwareDecoder("video/av01") }
     private lateinit var hdrBtn: TextView
+
+    private inner class HdrVideoRenderer(
+        context: Context,
+        codecAdapterFactory: MediaCodecAdapter.Factory,
+        mediaCodecSelector: MediaCodecSelector,
+        allowedJoiningTimeMs: Long,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener
+    ) : MediaCodecVideoRenderer(
+        context,
+        codecAdapterFactory,
+        mediaCodecSelector,
+        allowedJoiningTimeMs,
+        enableDecoderFallback,
+        eventHandler,
+        eventListener,
+        50
+    ) {
+        override fun handleMessage(messageType: Int, message: Any?) {
+            if (messageType == MSG_RELEASE_VIDEO_CODEC) {
+                releaseCodec()
+                if (hdrTimingPending) {
+                    hdrStageReleaseMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
+                    Log.i(TAG, "hdr stage releaseCodec=${hdrStageReleaseMs}ms")
+                }
+                return
+            }
+            super.handleMessage(messageType, message)
+        }
+    }
     private var booster: LoudnessEnhancer? = null
     private var current: Uri? = null
     private lateinit var stats: Stats
@@ -256,7 +301,7 @@ class MainActivity : ComponentActivity() {
             val isVideo = config.format.sampleMimeType?.startsWith("video/") == true
             if (isVideo) {
                 val mf = config.mediaFormat
-                // Scan csd-0/1/2 directly so HDR10/HLG detection survives Media3 clearing Format.initializationData
+                // Scan csd-0/1/2 directly so HDR10/HLG + SEI metadata survive Media3 clearing Format.initializationData
                 val csdBuffers = buildList {
                     for (k in listOf("csd-0", "csd-1", "csd-2")) {
                         if (mf.containsKey(k)) {
@@ -268,15 +313,34 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (csdBuffers.isNotEmpty()) {
-                    val foundHdr = detectHdrFromHevcInitData(csdBuffers)
-                    if (foundHdr != null && streamDetectedHdr != foundHdr) {
-                        val playUri = current
-                        runOnUiThread {
-                            if (!isDestroyed && current == playUri) {
-                                streamDetectedHdr = foundHdr
-                                refreshHdrState()
+                    val info = extractHdrInfoFromHevcInitData(csdBuffers)
+                    if (info != null) {
+                        val changed = streamDetectedHdr != info.type ||
+                            (info.staticInfo != null && streamHdrInfo?.staticInfo == null)
+                        streamHdrInfo = info
+                        if (changed) {
+                            val playUri = current
+                            Log.i(TAG, "bitstream HDR SEI inspect: ${info.summary}")
+                            runOnUiThread {
+                                if (!isDestroyed && current == playUri) {
+                                    streamDetectedHdr = info.type
+                                    refreshHdrState()
+                                }
                             }
                         }
+                    }
+                }
+                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata in HDR mode when MKV container lacked Colour tags
+                val hdrInfo = streamHdrInfo
+                if (hdrModeEnabled && config.format.colorInfo == null && hdrInfo != null) {
+                    mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    mf.setInteger(
+                        MediaFormat.KEY_COLOR_TRANSFER,
+                        if (hdrInfo.type == "HLG") MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_ST2084
+                    )
+                    mf.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    hdrInfo.staticInfo?.let { bytes ->
+                        mf.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(bytes))
                     }
                 }
                 if (Build.VERSION.SDK_INT >= 31 && !hdrModeEnabled) {
@@ -285,6 +349,10 @@ class MainActivity : ComponentActivity() {
                         MediaFormat.COLOR_TRANSFER_SDR_VIDEO
                     )
                 }
+                if (hdrTimingPending) {
+                    hdrStageConfigMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
+                    Log.i(TAG, "hdr stage codecConfigure=${hdrStageConfigMs}ms")
+                }
                 val req = if (Build.VERSION.SDK_INT >= 31 &&
                     mf.containsKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)
                 ) mf.getInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST).toString() else "none"
@@ -292,13 +360,36 @@ class MainActivity : ComponentActivity() {
                     TAG,
                     "codec configure ${config.codecInfo.name} mime=${config.format.sampleMimeType} " +
                         "hdrMode=$hdrModeEnabled transferReq=$req colorInfo=${config.format.colorInfo} " +
-                        "format=$mf"
+                        "staticSei=${hdrInfo?.summary ?: "none"} format=$mf"
                 )
             }
             baseCodecFactory.createAdapter(config)
         }
         val renderers = object : DefaultRenderersFactory(this) {
             override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory = hdrAwareCodecFactory
+
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>
+            ) {
+                val vr = HdrVideoRenderer(
+                    context,
+                    getCodecAdapterFactory(),
+                    mediaCodecSelector,
+                    allowedVideoJoiningTimeMs,
+                    enableDecoderFallback,
+                    eventHandler,
+                    eventListener
+                )
+                videoRendererRef = vr
+                out.add(vr)
+            }
         }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
@@ -688,6 +779,8 @@ class MainActivity : ComponentActivity() {
         current = null
         lastMediaSource = null
         streamDetectedHdr = null
+        streamHdrInfo = null
+        hdrTimingPending = false
         hdrAvailable = false
         manualOrientation = null
         mini = false
@@ -816,8 +909,29 @@ class MainActivity : ComponentActivity() {
                 stats.videoDecoderIsHardware = !software
                 stats.videoDecoder = "$decoderName (${if (software) "software" else "hardware"})"
                 stats.videoActive = true
+                if (hdrTimingPending) {
+                    hdrStageDecoderInitMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
+                    Log.i(TAG, "hdr stage decoderInit=${hdrStageDecoderInitMs}ms name=$decoderName")
+                }
                 Log.i(TAG, "video decoder ${stats.videoDecoder} initData=${player.videoFormat?.initializationData?.map { it.size }}")
                 refreshHdrState()
+            }
+
+            override fun onRenderedFirstFrame(
+                eventTime: AnalyticsListener.EventTime,
+                output: Any,
+                renderTimeMs: Long
+            ) {
+                if (hdrTimingPending) {
+                    val firstFrameMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
+                    hdrTimingPending = false
+                    Log.i(
+                        TAG,
+                        "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} " +
+                            "release=${hdrStageReleaseMs}ms configure=${hdrStageConfigMs}ms " +
+                            "decoderInit=${hdrStageDecoderInitMs}ms firstFrame=${firstFrameMs}ms"
+                    )
+                }
             }
 
             override fun onVideoEnabled(
@@ -1825,8 +1939,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reconfigureVideoForHdrMode() {
-        val src = lastMediaSource ?: return
+        hdrSwitchStartMs = SystemClock.elapsedRealtime()
+        hdrStageReleaseMs = -1L
+        hdrStageConfigMs = -1L
+        hdrStageDecoderInitMs = -1L
+        hdrTimingPending = true
         val pos = player.currentPosition.coerceAtLeast(0L)
+        val vr = videoRendererRef
+        if (vr != null && player.playbackState != Player.STATE_IDLE && lastMediaSource != null) {
+            // Decoder-only restart: release only the video MediaCodec and seek within existing RAM/back-buffer
+            // without tearing down ExoPlayer, the HTTP/File source, or the 300 MB LoadControl buffer.
+            player.createMessage(vr)
+                .setType(MSG_RELEASE_VIDEO_CODEC)
+                .send()
+            player.seekTo(pos)
+            Log.i(TAG, "hdr decoder-only restart queued at pos=$pos hdrMode=$hdrModeEnabled")
+            return
+        }
+        val src = lastMediaSource ?: return
         val resume = player.playWhenReady
         val savedTracks = player.trackSelectionParameters
         player.stop()
@@ -1834,7 +1964,7 @@ class MainActivity : ComponentActivity() {
         player.trackSelectionParameters = savedTracks
         player.prepare()
         player.playWhenReady = resume
-        Log.i(TAG, "reconfigured video pipeline for hdrMode=$hdrModeEnabled at pos=$pos")
+        Log.i(TAG, "hdr full-pipeline restart fallback at pos=$pos hdrMode=$hdrModeEnabled")
     }
 
     private fun hasHardwareDecoder(mime: String): Boolean {
@@ -2114,6 +2244,8 @@ class MainActivity : ComponentActivity() {
         updateKeepScreenOn()
         quality.text = "--"
         streamDetectedHdr = null
+        streamHdrInfo = null
+        hdrTimingPending = false
         hdrAvailable = false
         hdrModeEnabled = true
         applyWindowHdr(false)
