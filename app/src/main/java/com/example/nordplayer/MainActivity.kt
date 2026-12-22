@@ -253,9 +253,12 @@ class MainActivity : ComponentActivity() {
         eventListener,
         50
     ) {
+        @Volatile private var awaitingFirstSwitchFrame = false
+
         override fun handleMessage(messageType: Int, message: Any?) {
             if (messageType == MSG_RELEASE_VIDEO_CODEC) {
                 releaseCodec()
+                awaitingFirstSwitchFrame = true
                 if (hdrTimingPending) {
                     hdrStageReleaseMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
                     Log.i(TAG, "hdr stage releaseCodec=${hdrStageReleaseMs}ms")
@@ -263,6 +266,28 @@ class MainActivity : ComponentActivity() {
                 return
             }
             super.handleMessage(messageType, message)
+        }
+
+        override fun renderOutputBufferV21(
+            codec: MediaCodecAdapter,
+            index: Int,
+            presentationTimeUs: Long,
+            releaseTimeNs: Long
+        ) {
+            super.renderOutputBufferV21(codec, index, presentationTimeUs, releaseTimeNs)
+            if (awaitingFirstSwitchFrame) {
+                awaitingFirstSwitchFrame = false
+                if (hdrTimingPending) {
+                    hdrTimingPending = false
+                    val firstFrameMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
+                    Log.i(
+                        TAG,
+                        "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} " +
+                            "release=${hdrStageReleaseMs}ms configure=${hdrStageConfigMs}ms " +
+                            "decoderInit=${hdrStageDecoderInitMs}ms firstFrame=${firstFrameMs}ms"
+                    )
+                }
+            }
         }
     }
     private var booster: LoudnessEnhancer? = null
@@ -917,23 +942,6 @@ class MainActivity : ComponentActivity() {
                 refreshHdrState()
             }
 
-            override fun onRenderedFirstFrame(
-                eventTime: AnalyticsListener.EventTime,
-                output: Any,
-                renderTimeMs: Long
-            ) {
-                if (hdrTimingPending) {
-                    val firstFrameMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
-                    hdrTimingPending = false
-                    Log.i(
-                        TAG,
-                        "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} " +
-                            "release=${hdrStageReleaseMs}ms configure=${hdrStageConfigMs}ms " +
-                            "decoderInit=${hdrStageDecoderInitMs}ms firstFrame=${firstFrameMs}ms"
-                    )
-                }
-            }
-
             override fun onVideoEnabled(
                 eventTime: AnalyticsListener.EventTime,
                 decoderCounters: DecoderCounters
@@ -1555,27 +1563,37 @@ class MainActivity : ComponentActivity() {
             loop.setColorFilter(if (on) ACCENT else Color.WHITE)
             showHud(if (on) "Loop on" else "Loop off")
         }
-        quality = label("--", 13f).apply {
+        val settingsBtn = view.findViewById<View>(androidx.media3.ui.R.id.exo_settings)
+        (cc as? android.widget.ImageButton)?.setPadding(dp(6), dp(6), dp(6), dp(6))
+        cc.layoutParams = LinearLayout.LayoutParams(dp(36), dp(44))
+        (settingsBtn as? android.widget.ImageButton)?.apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(44))
+        }
+        quality = label("--", 12f).apply {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             contentDescription = "Quality"
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(5), 0, dp(5), 0)
             setOnClickListener { showQuality() }
         }
         fitBtn = label("Fit", 12f).apply {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             contentDescription = "Fit mode"
-            setPadding(dp(7), 0, dp(7), 0)
+            setPadding(dp(5), 0, dp(5), 0)
             setOnClickListener { cycleFitMode() }
         }
+        loop.setPadding(dp(6), dp(6), dp(6), dp(6))
         var at = bar.indexOfChild(cc)
-        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(42), dp(46)))
-        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(46)))
-        bar.addView(fitBtn, LinearLayout.LayoutParams(-2, dp(46)))
+        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(36), dp(44)))
+        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(44)))
+        bar.addView(fitBtn, LinearLayout.LayoutParams(-2, dp(44)))
         // Exit fullscreen / mini player icon at bottom-right (YouTube position)
-        val exitFsBtn = icon(R.drawable.ic_exit_fullscreen, "Exit fullscreen / Mini player") { minimize() }
-        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(44), dp(46)))
+        val exitFsBtn = icon(R.drawable.ic_exit_fullscreen, "Exit fullscreen / Mini player") { minimize() }.apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(36), dp(44)))
     }
 
     // Buttons inside the floating window
