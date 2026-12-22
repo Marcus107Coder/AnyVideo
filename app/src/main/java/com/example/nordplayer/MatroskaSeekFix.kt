@@ -6,6 +6,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -469,4 +470,130 @@ class PatchedDataSource(private val up: DataSource, private val patches: List<Pa
     override fun getUri(): Uri? = up.uri
     override fun getResponseHeaders(): Map<String, List<String>> = up.responseHeaders
     override fun close() = up.close()
+}
+
+/**
+ * Splits unbounded HTTP reads into bounded Range chunks (256 KiB initial header probe, 2 MiB
+ * streaming windows) so closing/seeking in 50–100 GB MKVs never floods ADB USB buffers with
+ * dozens of megabytes of stale in-flight data.
+ */
+@OptIn(UnstableApi::class)
+class ChunkedHttpDataSource(
+    private val up: DataSource,
+    private val initialChunkBytes: Long = 256L * 1024L,
+    private val streamChunkBytes: Long = 2L * 1024L * 1024L
+) : DataSource {
+    private var openedSpec: DataSpec? = null
+    private var cursor = 0L
+    private var endPosition = -1L
+    private var totalFileSize = -1L
+    private var chunkRemaining = 0L
+    private var upOpen = false
+
+    override fun addTransferListener(listener: TransferListener) = up.addTransferListener(listener)
+
+    override fun open(dataSpec: DataSpec): Long {
+        close()
+        openedSpec = dataSpec
+        cursor = dataSpec.position
+        totalFileSize = -1L
+        val firstWin = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> minOf(dataSpec.length, streamChunkBytes)
+            cursor == 0L -> initialChunkBytes
+            else -> streamChunkBytes
+        }
+        val got = openWindow(dataSpec, cursor, firstWin)
+        endPosition = when {
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> cursor + dataSpec.length
+            totalFileSize > 0L -> totalFileSize
+            else -> -1L
+        }
+        if (got == C.LENGTH_UNSET.toLong()) {
+            return C.LENGTH_UNSET.toLong()
+        }
+        return if (endPosition >= 0L) (endPosition - cursor).coerceAtLeast(0L) else got
+    }
+
+    private fun parseTotalFromContentRange(headers: Map<String, List<String>>): Long {
+        val raw = headers.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+            ?.value?.firstOrNull() ?: return -1L
+        val slash = raw.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= raw.length) return -1L
+        return raw.substring(slash + 1).trim().toLongOrNull() ?: -1L
+    }
+
+    private fun openWindow(baseSpec: DataSpec, at: Long, win: Long): Long {
+        val sub = baseSpec.buildUpon().setPosition(at).setLength(win).build()
+        val len = up.open(sub)
+        upOpen = true
+        if (totalFileSize <= 0L) {
+            totalFileSize = parseTotalFromContentRange(up.responseHeaders)
+        }
+        if (len == C.LENGTH_UNSET.toLong()) {
+            chunkRemaining = -1L
+            return C.LENGTH_UNSET.toLong()
+        }
+        if (totalFileSize <= 0L && len < win) {
+            totalFileSize = at + len
+        }
+        chunkRemaining = len
+        return len
+    }
+
+    private fun closeUnderlying() {
+        if (upOpen) {
+            try {
+                up.close()
+            } finally {
+                upOpen = false
+            }
+        }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (endPosition >= 0L && cursor >= endPosition) return C.RESULT_END_OF_INPUT
+
+        while (true) {
+            if (chunkRemaining == 0L) {
+                closeUnderlying()
+                val spec = openedSpec ?: return C.RESULT_END_OF_INPUT
+                val nextWin = if (endPosition >= 0L) {
+                    minOf(streamChunkBytes, endPosition - cursor)
+                } else {
+                    streamChunkBytes
+                }
+                if (nextWin <= 0L) return C.RESULT_END_OF_INPUT
+                val got = openWindow(spec, cursor, nextWin)
+                if (got == 0L) return C.RESULT_END_OF_INPUT
+            }
+
+            val toRead = if (chunkRemaining > 0L) minOf(length.toLong(), chunkRemaining).toInt() else length
+            val n = up.read(buffer, offset, toRead)
+            if (n == C.RESULT_END_OF_INPUT) {
+                if (chunkRemaining < 0L || (endPosition >= 0L && cursor >= endPosition)) {
+                    return C.RESULT_END_OF_INPUT
+                }
+                chunkRemaining = 0L
+                continue
+            }
+            if (n > 0) {
+                cursor += n
+                if (chunkRemaining > 0L) {
+                    chunkRemaining = (chunkRemaining - n).coerceAtLeast(0L)
+                }
+            }
+            return n
+        }
+    }
+
+    override fun getUri(): Uri? = up.uri ?: openedSpec?.uri
+    override fun getResponseHeaders(): Map<String, List<String>> = up.responseHeaders
+
+    override fun close() {
+        openedSpec = null
+        chunkRemaining = 0L
+        endPosition = -1L
+        closeUnderlying()
+    }
 }

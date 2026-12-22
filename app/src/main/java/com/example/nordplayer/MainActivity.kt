@@ -2343,10 +2343,9 @@ class MainActivity : ComponentActivity() {
                         .setConnectTimeoutMs(8_000)
                         .setReadTimeoutMs(30_000)
                         .setAllowCrossProtocolRedirects(true)
-                    val factory: DataSource.Factory = if (analysis.patches.isNotEmpty()) {
-                        DataSource.Factory { PatchedDataSource(httpFactory.createDataSource(), analysis.patches) }
-                    } else {
-                        httpFactory
+                    val factory: DataSource.Factory = DataSource.Factory {
+                        val chunked = ChunkedHttpDataSource(httpFactory.createDataSource())
+                        if (analysis.patches.isNotEmpty()) PatchedDataSource(chunked, analysis.patches) else chunked
                     }
                     val extractors = DefaultExtractorsFactory()
                         .setMatroskaExtractorFlags(0)
