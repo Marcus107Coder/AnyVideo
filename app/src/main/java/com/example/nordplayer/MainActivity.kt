@@ -998,6 +998,10 @@ class MainActivity : ComponentActivity() {
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
                     if (mini) return false
+                    if (fast) {
+                        fast = false
+                        player.setPlaybackSpeed(1f)
+                    }
                     if (fitMode == FitMode.CROP) {
                         fitMode = FitMode.FIT
                         pinchScale = fillRatioEstimate().coerceIn(1.1f, 1.5f)
@@ -1049,6 +1053,11 @@ class MainActivity : ComponentActivity() {
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean {
                 mode = 0
+                if (e.pointerCount <= 1) multiTouchActive = false
+                if (fast) {
+                    fast = false
+                    player.setPlaybackSpeed(1f)
+                }
                 return true
             }
 
@@ -1082,7 +1091,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onLongPress(e: MotionEvent) {
-                if (!player.isPlaying) return
+                if (multiTouchActive || scaleDetector.isInProgress || !player.isPlaying) return
                 fast = true
                 player.setPlaybackSpeed(2f)
                 view.hideController()
@@ -1161,7 +1170,13 @@ class MainActivity : ComponentActivity() {
         view.setOnTouchListener { _, event ->
             if (!mini) scaleDetector.onTouchEvent(event)
             if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                val firstMulti = !multiTouchActive
                 multiTouchActive = true
+                if (firstMulti) {
+                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                    detector.onTouchEvent(cancel)
+                    cancel.recycle()
+                }
                 if (fast) {
                     fast = false
                     player.setPlaybackSpeed(1f)
