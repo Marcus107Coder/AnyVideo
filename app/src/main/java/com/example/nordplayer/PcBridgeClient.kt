@@ -10,12 +10,17 @@ import android.provider.OpenableColumns
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class PcPing(val ok: Boolean, val host: String = "", val version: String = "")
+
+data class DiscoveredPc(val host: String, val url: String)
 
 data class PcRootItem(
     val name: String,
@@ -53,10 +58,69 @@ class PcBridgeClient(private val context: Context) {
                 if (it.startsWith("http://") || it.startsWith("https://")) it else "http://$it"
             }
             prefs.edit().putString("base_url", cleaned).apply()
+            rememberUrl(cleaned)
         }
+
+    fun savedUrls(): List<String> {
+        val raw = prefs.getString("recent_urls", DEFAULT_URL) ?: DEFAULT_URL
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    private fun rememberUrl(url: String) {
+        val next = (listOf(url) + savedUrls()).distinct().take(5)
+        prefs.edit().putString("recent_urls", next.joinToString("\n")).apply()
+    }
 
     fun resetToUsbDefault() {
         baseUrl = DEFAULT_URL
+    }
+
+    fun discoverLanLaptops(timeoutMs: Int = 1100): List<DiscoveredPc> {
+        val found = linkedMapOf<String, DiscoveredPc>()
+        try {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                sock.soTimeout = 350
+                val probe = "ANYVIDEO_DISCOVER".toByteArray(Charsets.UTF_8)
+                val packet = DatagramPacket(
+                    probe,
+                    probe.size,
+                    InetAddress.getByName("255.255.255.255"),
+                    DISCOVERY_PORT
+                )
+                sock.send(packet)
+                val deadline = System.currentTimeMillis() + timeoutMs
+                val buf = ByteArray(1024)
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        val resp = DatagramPacket(buf, buf.size)
+                        sock.receive(resp)
+                        val json = JSONObject(String(resp.data, 0, resp.length, Charsets.UTF_8))
+                        val host = json.optString("host", resp.address.hostAddress ?: "PC")
+                        val port = json.optInt("port", 8765)
+                        val senderIp = resp.address.hostAddress
+                        val ips = buildList {
+                            if (!senderIp.isNullOrBlank()) add(senderIp)
+                            val arr = json.optJSONArray("ips")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val ip = arr.optString(i)
+                                    if (ip.isNotBlank() && !contains(ip)) add(ip)
+                                }
+                            }
+                        }
+                        ips.firstOrNull()?.let { ip ->
+                            val url = "http://$ip:$port"
+                            found[url] = DiscoveredPc(host, url)
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return found.values.toList()
     }
 
     fun fileStreamUrl(path: String): Uri =
@@ -321,5 +385,6 @@ class PcBridgeClient(private val context: Context) {
 
     companion object {
         const val DEFAULT_URL = "http://127.0.0.1:8765"
+        const val DISCOVERY_PORT = 8766
     }
 }

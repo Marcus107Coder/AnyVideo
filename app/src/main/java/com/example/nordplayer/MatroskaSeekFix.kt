@@ -12,6 +12,8 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import java.io.File
 import java.io.FileInputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 
@@ -129,55 +131,7 @@ fun analyzeMkvSeek(context: Context, uri: Uri): SeekAnalysis {
     val direct = resolveDirectFile(context, uri)
     return try {
         val analyze: (FileChannel) -> SeekAnalysis = { ch ->
-            val ebml = ch.element(0)
-            if (ebml.id != 0x1A45DFA3L) {
-                // Not an MKV — don't force MKV CBR seeking
-                SeekAnalysis(emptyList(), hasCues = true, directFile = direct)
-            } else {
-                val segment = ch.element(ebml.data + ebml.size)
-                require(segment.id == SEGMENT)
-                var p = segment.data
-                var head = ch.element(p)
-                var tries = 0
-                while (head.id != SEEK_HEAD && tries++ < 8) {
-                    p = head.data + head.size
-                    head = ch.element(p)
-                }
-                if (head.id != SEEK_HEAD) {
-                    SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
-                } else {
-                    val first = ch.entries(head)
-                    if (first.any { it.target == CUES }) {
-                        SeekAnalysis(emptyList(), hasCues = true, directFile = direct)
-                    } else {
-                        val link = first.firstOrNull { it.target == SEEK_HEAD && it.idLen == 4 }
-                        if (link == null) {
-                            SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
-                        } else {
-                            val second = ch.element(segment.data + link.pos)
-                            if (second.id != SEEK_HEAD) {
-                                SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
-                            } else {
-                                val cues = ch.entries(second).firstOrNull { it.target == CUES }
-                                if (cues == null) {
-                                    SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
-                                } else {
-                                    require(link.posLen >= 8 || cues.pos < (1L shl (8 * link.posLen)))
-                                    val pos = ByteArray(link.posLen) { i ->
-                                        (cues.pos ushr (8 * (link.posLen - 1 - i))).toByte()
-                                    }
-                                    val id = byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B)
-                                    SeekAnalysis(
-                                        patches = listOf(Patch(link.idAt, id), Patch(link.posAt, pos)),
-                                        hasCues = true,
-                                        directFile = direct
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            analyzeMkvBytes(direct) { at, n -> ch.bytes(at, n) }
         }
 
         if (direct != null) {
@@ -191,6 +145,120 @@ fun analyzeMkvSeek(context: Context, uri: Uri): SeekAnalysis {
         // Not an MKV or not seekable: treat Cues as unknown so player uses safe default
         SeekAnalysis(emptyList(), hasCues = true, directFile = direct)
     }
+}
+
+/**
+ * Inspects remote HTTP MKVs via small Range requests (~4 KiB windows) so files whose Cues live
+ * behind a secondary SeekHead can still seek immediately without scanning clusters over USB/Wi-Fi.
+ */
+fun analyzeRemoteMkvSeek(url: String): SeekAnalysis {
+    return try {
+        var cachedStart = -1L
+        var cachedBuf = ByteArray(0)
+        val readRange: (Long, Int) -> ByteArray = { at, n ->
+            if (cachedStart >= 0 && at >= cachedStart && at + n <= cachedStart + cachedBuf.size) {
+                val off = (at - cachedStart).toInt()
+                cachedBuf.copyOfRange(off, off + n)
+            } else {
+                val winLen = maxOf(n, 4096)
+                val conn = URL(url).openConnection() as HttpURLConnection
+                conn.connectTimeout = 2500
+                conn.readTimeout = 2500
+                conn.setRequestProperty("Range", "bytes=$at-${at + winLen - 1}")
+                val data = try {
+                    if (conn.responseCode !in 200..299) error("http ${conn.responseCode}")
+                    conn.inputStream.use { it.readBytes() }
+                } finally {
+                    conn.disconnect()
+                }
+                cachedStart = at
+                cachedBuf = data
+                require(data.size >= n)
+                data.copyOfRange(0, n)
+            }
+        }
+        analyzeMkvBytes(null, readRange)
+    } catch (_: Exception) {
+        SeekAnalysis(emptyList(), hasCues = true, directFile = null)
+    }
+}
+
+private fun analyzeMkvBytes(direct: File?, readBytes: (Long, Int) -> ByteArray): SeekAnalysis {
+    fun elementAt(at: Long): Element {
+        var p = at
+        fun vint(keepMarker: Boolean): Long {
+            val first = readBytes(p, 1)[0].toInt() and 0xff
+            val len = Integer.numberOfLeadingZeros(first) - 23
+            require(len in 1..8)
+            var v = number(readBytes(p, len))
+            if (!keepMarker) v = v and (1L shl (7 * len)) - 1
+            p += len
+            return v
+        }
+        val id = vint(true)
+        val size = vint(false)
+        return Element(id, p, size)
+    }
+
+    fun entriesIn(head: Element): List<Entry> {
+        val out = mutableListOf<Entry>()
+        var p = head.data
+        while (p < head.data + head.size) {
+            val seek = elementAt(p)
+            if (seek.id == SEEK) {
+                var q = seek.data
+                var id: Element? = null
+                var pos: Element? = null
+                while (q < seek.data + seek.size) {
+                    val e = elementAt(q)
+                    if (e.id == SEEK_ID) id = e
+                    if (e.id == SEEK_POS) pos = e
+                    q = e.data + e.size
+                }
+                if (id != null && pos != null) {
+                    out += Entry(
+                        number(readBytes(id.data, id.size.toInt())), id.data, id.size.toInt(),
+                        pos.data, pos.size.toInt(), number(readBytes(pos.data, pos.size.toInt()))
+                    )
+                }
+            }
+            p = seek.data + seek.size
+        }
+        return out
+    }
+
+    val ebml = elementAt(0)
+    if (ebml.id != 0x1A45DFA3L) {
+        return SeekAnalysis(emptyList(), hasCues = true, directFile = direct)
+    }
+    val segment = elementAt(ebml.data + ebml.size)
+    require(segment.id == SEGMENT)
+    var p = segment.data
+    var head = elementAt(p)
+    var tries = 0
+    while (head.id != SEEK_HEAD && tries++ < 8) {
+        p = head.data + head.size
+        head = elementAt(p)
+    }
+    if (head.id != SEEK_HEAD) return SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
+    val first = entriesIn(head)
+    if (first.any { it.target == CUES }) return SeekAnalysis(emptyList(), hasCues = true, directFile = direct)
+    val link = first.firstOrNull { it.target == SEEK_HEAD && it.idLen == 4 }
+        ?: return SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
+    val second = elementAt(segment.data + link.pos)
+    if (second.id != SEEK_HEAD) return SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
+    val cues = entriesIn(second).firstOrNull { it.target == CUES }
+        ?: return SeekAnalysis(emptyList(), hasCues = false, directFile = direct)
+    require(link.posLen >= 8 || cues.pos < (1L shl (8 * link.posLen)))
+    val pos = ByteArray(link.posLen) { i ->
+        (cues.pos ushr (8 * (link.posLen - 1 - i))).toByte()
+    }
+    val id = byteArrayOf(0x1C, 0x53, 0xBB.toByte(), 0x6B)
+    return SeekAnalysis(
+        patches = listOf(Patch(link.idAt, id), Patch(link.posAt, pos)),
+        hasCues = true,
+        directFile = direct
+    )
 }
 
 fun findSeekFix(context: Context, uri: Uri): List<Patch> = analyzeMkvSeek(context, uri).patches

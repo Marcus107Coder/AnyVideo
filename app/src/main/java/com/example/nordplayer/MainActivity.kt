@@ -419,14 +419,14 @@ class MainActivity : ComponentActivity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
-        // Large RAM buffer (300 MB) + 15s back-buffer for instant small skips & fast starts
+        // Large RAM buffer (300 MB) + 15s back-buffer with fast start/seek thresholds (0.5s start, 1.0s rebuffer)
         val loadControl = DefaultLoadControl.Builder()
             .setTargetBufferBytes(300 * 1024 * 1024)
             .setBufferDurationsMs(
                 15_000, // minBufferMs
                 60_000, // maxBufferMs
-                1_500,  // bufferForPlaybackMs
-                2_000   // bufferForPlaybackAfterRebufferMs
+                500,    // bufferForPlaybackMs (fast start)
+                1_000   // bufferForPlaybackAfterRebufferMs (faster seeks on large files)
             )
             .setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(15_000, true)
@@ -475,7 +475,7 @@ class MainActivity : ComponentActivity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        val boost = pill("Boost off") {}
+        val boost = pill("Boost") {}
         boost.setOnClickListener {
             try {
                 val effect = booster ?: LoudnessEnhancer(sessionId).also { booster = it }
@@ -484,12 +484,13 @@ class MainActivity : ComponentActivity() {
                 effect.enabled = on
                 stats.boostEnabled = on
                 stats.boostGainDb = if (on) 8f else 0f
-                boost.text = if (on) "Boost on" else "Boost off"
+                boost.text = "Boost"
                 boost.setTextColor(if (on) ACCENT else Color.WHITE)
             } catch (e: RuntimeException) {
                 Toast.makeText(this, "Boost not supported", Toast.LENGTH_SHORT).show()
             }
         }
+        fitBtn = pill("Fit") { cycleFitMode() }
         hdrBtn = pill("SDR") { toggleHdrMode() }.apply {
             alpha = 0.4f
         }
@@ -505,9 +506,10 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(2) }
             )
             addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(hdrBtn.apply { setPadding(dp(12), dp(7), dp(12), dp(7)); textSize = 13f }, gap())
-            addView(pill("Stats") { toggleStats() }.apply { setPadding(dp(12), dp(7), dp(12), dp(7)); textSize = 13f }, gap())
-            addView(boost.apply { setPadding(dp(12), dp(7), dp(12), dp(7)); textSize = 13f }, gap())
+            addView(fitBtn.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
+            addView(hdrBtn.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
+            addView(pill("Stats") { toggleStats() }.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
+            addView(boost.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
             addView(
                 icon(R.drawable.ic_rotate, "Rotate screen (long press for auto)") { togglePlayerRotation() }.apply {
                     setOnLongClickListener {
@@ -1563,37 +1565,19 @@ class MainActivity : ComponentActivity() {
             loop.setColorFilter(if (on) ACCENT else Color.WHITE)
             showHud(if (on) "Loop on" else "Loop off")
         }
-        val settingsBtn = view.findViewById<View>(androidx.media3.ui.R.id.exo_settings)
-        (cc as? android.widget.ImageButton)?.setPadding(dp(6), dp(6), dp(6), dp(6))
-        cc.layoutParams = LinearLayout.LayoutParams(dp(36), dp(44))
-        (settingsBtn as? android.widget.ImageButton)?.apply {
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(44))
-        }
-        quality = label("--", 12f).apply {
+        quality = label("--", 13f).apply {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             contentDescription = "Quality"
-            setPadding(dp(5), 0, dp(5), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             setOnClickListener { showQuality() }
         }
-        fitBtn = label("Fit", 12f).apply {
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            contentDescription = "Fit mode"
-            setPadding(dp(5), 0, dp(5), 0)
-            setOnClickListener { cycleFitMode() }
-        }
-        loop.setPadding(dp(6), dp(6), dp(6), dp(6))
         var at = bar.indexOfChild(cc)
-        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(36), dp(44)))
-        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(44)))
-        bar.addView(fitBtn, LinearLayout.LayoutParams(-2, dp(44)))
+        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(48), dp(48)))
+        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(48)))
         // Exit fullscreen / mini player icon at bottom-right (YouTube position)
-        val exitFsBtn = icon(R.drawable.ic_exit_fullscreen, "Exit fullscreen / Mini player") { minimize() }.apply {
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-        }
-        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(36), dp(44)))
+        val exitFsBtn = icon(R.drawable.ic_exit_fullscreen, "Exit fullscreen / Mini player") { minimize() }
+        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
     }
 
     // Buttons inside the floating window
@@ -1756,7 +1740,7 @@ class MainActivity : ComponentActivity() {
                     view.useController = true
                     enforceZOrder()
                     syncBackCallbacks()
-                    requestedOrientation = manualOrientation ?: ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    requestedOrientation = manualOrientation ?: ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     updatePip()
                 }
             })
@@ -2166,8 +2150,24 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             hint = "http://127.0.0.1:8765"
         }
-        fun connectWithCurrentUrl(fromReset: Boolean) {
-            val entered = pcClient.baseUrl
+        val discoveredBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val scanStatus = label("Scanning Wi-Fi for laptops…", 12f).apply {
+            alpha = 0.7f
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        discoveredBox.addView(scanStatus)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+            addView(discoveredBox)
+        }
+        lateinit var dlg: android.app.AlertDialog
+        fun connectWithUrl(url: String, fromReset: Boolean) {
+            pcClient.baseUrl = url
             thread {
                 val res = pcClient.ping(1500)
                 runOnUiThread {
@@ -2176,35 +2176,83 @@ class MainActivity : ComponentActivity() {
                     pcHostName = res.host
                     library.setPcConnected(res.ok, res.host)
                     if (res.ok) {
+                        if (dlg.isShowing) dlg.dismiss()
                         showPcBrowserUi()
                     } else {
                         val msg = when {
-                            entered.contains(":5037") -> "Port 5037 is ADB; PC Bridge uses 8765 (tap Reset USB)"
+                            url.contains(":5037") -> "Port 5037 is ADB; PC Bridge uses 8765 (tap Reset USB)"
                             fromReset -> "Reset to 127.0.0.1:8765, but PC Bridge isn't reachable yet"
-                            else -> "Still couldn't reach PC bridge"
+                            else -> "Couldn't reach $url"
                         }
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
         }
-        android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        fun renderCandidates(lan: List<DiscoveredPc>) {
+            discoveredBox.removeAllViews()
+            if (lan.isNotEmpty()) {
+                discoveredBox.addView(label("Nearby Wi-Fi laptops (tap to connect):", 12f).apply {
+                    setTextColor(ACCENT)
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+                for (p in lan) {
+                    val row = label("• ${p.host}  (${p.url})", 13f).apply {
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = rounded(0x26FFFFFF)
+                        setOnClickListener {
+                            input.setText(p.url)
+                            connectWithUrl(p.url, fromReset = false)
+                        }
+                    }
+                    discoveredBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+                }
+            } else {
+                discoveredBox.addView(label("No Wi-Fi laptops found yet (run Start-PC-Bridge-WiFi.bat on any laptop).", 11.5f).apply {
+                    alpha = 0.65f
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+            }
+            val recent = pcClient.savedUrls().filter { u -> lan.none { it.url == u } }
+            if (recent.isNotEmpty()) {
+                discoveredBox.addView(label("Saved / USB:", 11.5f).apply {
+                    alpha = 0.6f
+                    setPadding(0, dp(8), 0, dp(2))
+                })
+                for (u in recent.take(3)) {
+                    val row = label(if (u == PcBridgeClient.DEFAULT_URL) "• USB Cable ($u)" else "• $u", 12.5f).apply {
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                        setOnClickListener {
+                            input.setText(u)
+                            connectWithUrl(u, fromReset = false)
+                        }
+                    }
+                    discoveredBox.addView(row)
+                }
+            }
+        }
+        dlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("PC not connected")
             .setMessage(
-                "Plug in your PC over USB (USB Debugging on). The PC bridge auto-starts silently on login, " +
-                    "so it connects automatically.\n\nIf you want Wi-Fi instead, enter your PC URL below:"
+                "For USB: copy pc-bridge to any laptop and run Start-PC-Bridge.bat.\n" +
+                    "For Wi-Fi (any laptop, no ADB): run Start-PC-Bridge-WiFi.bat:"
             )
-            .setView(input)
+            .setView(container)
             .setPositiveButton("Connect") { _, _ ->
-                pcClient.baseUrl = input.text.toString()
-                connectWithCurrentUrl(fromReset = false)
+                connectWithUrl(input.text.toString(), fromReset = false)
             }
             .setNeutralButton("Reset USB") { _, _ ->
                 pcClient.resetToUsbDefault()
-                connectWithCurrentUrl(fromReset = true)
+                connectWithUrl(PcBridgeClient.DEFAULT_URL, fromReset = true)
             }
             .setNegativeButton("Close", null)
             .show()
+        thread {
+            val found = pcClient.discoverLanLaptops(1200)
+            runOnUiThread {
+                if (!isDestroyed && dlg.isShowing) renderCandidates(found)
+            }
+        }
     }
 
     // Lists the video tracks that are really inside the file
@@ -2283,29 +2331,42 @@ class MainActivity : ComponentActivity() {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .build()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         player.stop()
         if (isRemote) {
-            val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-                .setConnectTimeoutMs(10_000)
-                .setReadTimeoutMs(30_000)
-                .setAllowCrossProtocolRedirects(true)
-            val extractors = DefaultExtractorsFactory()
-                .setMatroskaExtractorFlags(0) // use Cues index directly without cluster scanning
-            val mediaSource = ProgressiveMediaSource.Factory(httpFactory, extractors).createMediaSource(
-                MediaItem.Builder().setUri(uri)
-                    .setMediaMetadata(MediaMetadata.Builder().setTitle(displayTitle).build())
-                    .build()
-            )
-            lastMediaSource = mediaSource
-            player.setMediaSource(mediaSource)
-            player.prepare()
-            player.play()
-            topBar.animate().cancel()
-            topBar.alpha = 1f
-            topBar.visibility = View.VISIBLE
-            topBar.bringToFront()
-            view.showController()
+            thread {
+                val analysis = analyzeRemoteMkvSeek(uri.toString())
+                runOnUiThread {
+                    if (current != uri || isDestroyed) return@runOnUiThread
+                    Log.i(TAG, "remote seek analysis patches=${analysis.patches.size} hasCues=${analysis.hasCues}")
+                    val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                        .setConnectTimeoutMs(8_000)
+                        .setReadTimeoutMs(30_000)
+                        .setAllowCrossProtocolRedirects(true)
+                    val factory: DataSource.Factory = if (analysis.patches.isNotEmpty()) {
+                        DataSource.Factory { PatchedDataSource(httpFactory.createDataSource(), analysis.patches) }
+                    } else {
+                        httpFactory
+                    }
+                    val extractors = DefaultExtractorsFactory()
+                        .setMatroskaExtractorFlags(0)
+                        .setConstantBitrateSeekingEnabled(!analysis.hasCues)
+                    val mediaSource = ProgressiveMediaSource.Factory(factory, extractors).createMediaSource(
+                        MediaItem.Builder().setUri(uri)
+                            .setMediaMetadata(MediaMetadata.Builder().setTitle(displayTitle).build())
+                            .build()
+                    )
+                    lastMediaSource = mediaSource
+                    player.setMediaSource(mediaSource)
+                    player.prepare()
+                    player.play()
+                    topBar.animate().cancel()
+                    topBar.alpha = 1f
+                    topBar.visibility = View.VISIBLE
+                    topBar.bringToFront()
+                    view.showController()
+                }
+            }
             return
         }
         thread {
