@@ -43,6 +43,7 @@ import android.os.SystemClock
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.media.MediaCodecList
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Bundle
@@ -54,6 +55,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -88,8 +90,10 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
+import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -206,9 +210,15 @@ class MainActivity : ComponentActivity() {
     private val backToLibrary = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() = minimize()
     }
+    private enum class FitMode { FIT, CROP, ORIGINAL }
+    private var fitMode = FitMode.FIT
+    private var pinchScale = 1f
+    private lateinit var fitBtn: TextView
     private var hdrAvailable = false
     private var hdrModeEnabled = true
     private var streamDetectedHdr: String? = null
+    private var av1WarnedUri: Uri? = null
+    private val hasHwAv1 by lazy { hasHardwareDecoder("video/av01") }
     private lateinit var hdrBtn: TextView
     private var booster: LoudnessEnhancer? = null
     private var current: Uri? = null
@@ -577,6 +587,7 @@ class MainActivity : ComponentActivity() {
                     if (isInPictureInPictureMode || sw < dp(240) || sh < dp(240)) return@post
                     if (statsPanel.visibility == View.VISIBLE) resizeStatsPanel()
                     if (mini && !miniAnimating) placeMini()
+                    if (!mini && !isInPictureInPictureMode && current != null) applyFitMode(false)
                     if (current != null) updatePip()
                 }
             }
@@ -689,6 +700,9 @@ class MainActivity : ComponentActivity() {
         miniControls.animate().cancel()
         library.animate().cancel()
         library.alpha = 1f
+        fitMode = FitMode.FIT
+        pinchScale = 1f
+        applyFitMode(false)
         miniProgress.removeCallbacks(tickMiniProgress)
         fillScreen()
         view.useController = true
@@ -744,6 +758,7 @@ class MainActivity : ComponentActivity() {
                 val vf = player.videoFormat
                 if (vf != null && vf.width > 0 && vf.height > 0) {
                     refreshQualityBadge(vf.width, vf.height)
+                    check4kAv1Support(vf)
                 }
                 refreshHdrState()
             }
@@ -768,6 +783,8 @@ class MainActivity : ComponentActivity() {
                     val vf = player.videoFormat
                     if (vf != null && vf.width > 0 && vf.height > 0) {
                         refreshQualityBadge(vf.width, vf.height)
+                        check4kAv1Support(vf)
+                        applyFitMode(false)
                     }
                     refreshHdrState()
                     Log.i(TAG, "ready seekable=${player.isCurrentMediaItemSeekable} " +
@@ -846,11 +863,65 @@ class MainActivity : ComponentActivity() {
 
     private fun addGestures() {
         var startLevel = 0f
-        var mode = 0 // 0 none, 1 brightness, 2 volume, 3 seek
+        var mode = 0 // 0 none, 1 brightness, 2 volume, 3 seek, 4 drag-to-mini
         var startPos = 0L
         var target = 0L
         var downY = 0f
         var fast = false
+        var multiTouchActive = false
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                    if (mini) return false
+                    if (fitMode == FitMode.CROP) {
+                        fitMode = FitMode.FIT
+                        pinchScale = fillRatioEstimate().coerceIn(1.1f, 1.5f)
+                        applyFitMode(false)
+                    } else if (fitMode == FitMode.ORIGINAL) {
+                        fitMode = FitMode.FIT
+                        pinchScale = 1f
+                        applyFitMode(false)
+                    }
+                    return true
+                }
+
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    if (mini) return false
+                    pinchScale = (pinchScale * d.scaleFactor).coerceIn(0.82f, 3.0f)
+                    applyFitMode(false)
+                    showHud("Zoom ${(pinchScale * 100).roundToInt()}%", false)
+                    return true
+                }
+
+                override fun onScaleEnd(d: ScaleGestureDetector) {
+                    if (mini) return
+                    val fill = fillRatioEstimate()
+                    when {
+                        pinchScale <= 0.92f -> {
+                            fitMode = FitMode.FIT
+                            pinchScale = 1f
+                            applyFitMode(true)
+                        }
+                        fill > 1.04f && kotlin.math.abs(pinchScale - fill) <= 0.18f -> {
+                            fitMode = FitMode.CROP
+                            pinchScale = 1f
+                            applyFitMode(true)
+                        }
+                        pinchScale >= 1.12f -> {
+                            fitMode = FitMode.FIT
+                            applyFitMode(false)
+                            showHud("Zoom ${String.format(Locale.US, "%.2f", pinchScale)}×")
+                        }
+                        else -> {
+                            fitMode = FitMode.FIT
+                            pinchScale = 1f
+                            applyFitMode(true)
+                        }
+                    }
+                }
+            }
+        )
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean {
                 mode = 0
@@ -948,8 +1019,14 @@ class MainActivity : ComponentActivity() {
                 }
                 val level = (startLevel + (start.y - e2.y) / (view.height * 0.7f)).coerceIn(0f, 1f)
                 if (mode == 1) {
-                    applyPlayerBrightness(level)
-                    showHud("☀  Brightness ${(level * 100).roundToInt()}%")
+                    if (level < 0.03f) {
+                        resetBrightnessToSystem()
+                        showHud("☀  Brightness: Auto (Phone)")
+                    } else {
+                        val clamped = level.coerceIn(0.05f, 1f)
+                        applyPlayerBrightness(clamped)
+                        showHud("☀  Brightness ${(clamped * 100).roundToInt()}%")
+                    }
                 } else {
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, (level * max).roundToInt(), 0)
                     showHud("🔊  Volume ${(level * 100).roundToInt()}%")
@@ -958,7 +1035,22 @@ class MainActivity : ComponentActivity() {
             }
         })
         view.setOnTouchListener { _, event ->
-            detector.onTouchEvent(event)
+            if (!mini) scaleDetector.onTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                multiTouchActive = true
+                if (fast) {
+                    fast = false
+                    player.setPlaybackSpeed(1f)
+                }
+                if (mode == 4) cancelDragToMini()
+                if (mode != 0) {
+                    mode = 0
+                    hud.visibility = View.GONE
+                }
+            }
+            if (!multiTouchActive && !scaleDetector.isInProgress) {
+                detector.onTouchEvent(event)
+            }
             val ended = event.actionMasked == MotionEvent.ACTION_UP ||
                 event.actionMasked == MotionEvent.ACTION_CANCEL
             if (ended && fast) {
@@ -980,6 +1072,7 @@ class MainActivity : ComponentActivity() {
                 if (event.actionMasked == MotionEvent.ACTION_UP) player.seekTo(target)
                 hud.visibility = View.GONE
             }
+            if (ended) multiTouchActive = false
             true
         }
     }
@@ -1151,7 +1244,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyPlayerBrightness(level: Float) {
-        val clamped = level.coerceIn(0.01f, 1f)
+        val clamped = level.coerceIn(0.05f, 1f)
         if (Settings.System.canWrite(this)) {
             val rawNow = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
             val (min, max) = brightnessBounds(rawNow)
@@ -1241,6 +1334,10 @@ class MainActivity : ComponentActivity() {
         miniProgress.removeCallbacks(tickMiniProgress)
         tickMiniProgress.run()
         manualOrientation = null
+        fitMode = FitMode.FIT
+        pinchScale = 1f
+        applyFitMode(false)
+        av1WarnedUri = null
         resetBrightnessToSystem()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         startPcPollIfNeeded()
@@ -1351,12 +1448,20 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(10), 0, dp(10), 0)
             setOnClickListener { showQuality() }
         }
+        fitBtn = label("Fit", 12f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            contentDescription = "Fit mode"
+            setPadding(dp(7), 0, dp(7), 0)
+            setOnClickListener { cycleFitMode() }
+        }
         var at = bar.indexOfChild(cc)
-        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(48), dp(48)))
-        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(48)))
+        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(42), dp(46)))
+        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(46)))
+        bar.addView(fitBtn, LinearLayout.LayoutParams(-2, dp(46)))
         // Exit fullscreen / mini player icon at bottom-right (YouTube position)
         val exitFsBtn = icon(R.drawable.ic_exit_fullscreen, "Exit fullscreen / Mini player") { minimize() }
-        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(44), dp(46)))
     }
 
     // Buttons inside the floating window
@@ -1399,6 +1504,9 @@ class MainActivity : ComponentActivity() {
     private fun minimize(animate: Boolean = true) {
         if (current == null || mini) return
         mini = true
+        fitMode = FitMode.FIT
+        pinchScale = 1f
+        applyFitMode(false)
         backToLibrary.isEnabled = false
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
@@ -1527,6 +1635,9 @@ class MainActivity : ComponentActivity() {
     private fun prepareForPip() {
         if (current == null) return
         if (mini) wasMiniBeforePip = true
+        fitMode = FitMode.FIT
+        pinchScale = 1f
+        applyFitMode(false)
         fillScreen()
         mini = false
         miniAnimating = false
@@ -1726,6 +1837,82 @@ class MainActivity : ComponentActivity() {
         Log.i(TAG, "reconfigured video pipeline for hdrMode=$hdrModeEnabled at pos=$pos")
     }
 
+    private fun hasHardwareDecoder(mime: String): Boolean {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        return list.any { info ->
+            !info.isEncoder && !info.isSoftwareOnly &&
+                info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+        }
+    }
+
+    private fun check4kAv1Support(vf: androidx.media3.common.Format) {
+        if (vf.sampleMimeType != "video/av01") return
+        val longSide = maxOf(vf.width, vf.height)
+        if (longSide > 2048 && !hasHwAv1 && av1WarnedUri != current) {
+            av1WarnedUri = current
+            Log.w(TAG, "4K AV1 SW decode fallback (${vf.width}x${vf.height}) on device without HW AV1")
+            Toast.makeText(this, "4K AV1 uses CPU software decode on this device", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun fillRatioEstimate(): Float {
+        val cf = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame) ?: return 1.18f
+        if (cf.width <= 0 || cf.height <= 0 || view.width <= 0 || view.height <= 0) return 1.18f
+        val rx = view.width.toFloat() / cf.width.toFloat()
+        val ry = view.height.toFloat() / cf.height.toFloat()
+        return maxOf(rx, ry).coerceIn(1f, 3f)
+    }
+
+    private fun cycleFitMode() {
+        fitMode = when (fitMode) {
+            FitMode.FIT -> FitMode.CROP
+            FitMode.CROP -> FitMode.ORIGINAL
+            FitMode.ORIGINAL -> FitMode.FIT
+        }
+        pinchScale = 1f
+        applyFitMode(true)
+    }
+
+    private fun applyFitMode(showNotice: Boolean) {
+        val cf = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame) ?: return
+        cf.pivotX = cf.width / 2f
+        cf.pivotY = cf.height / 2f
+        when (fitMode) {
+            FitMode.FIT -> {
+                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                cf.scaleX = pinchScale
+                cf.scaleY = pinchScale
+                fitBtn.text = if (pinchScale > 1.03f) "${String.format(Locale.US, "%.1f", pinchScale)}×" else "Fit"
+                fitBtn.setTextColor(if (pinchScale > 1.03f) ACCENT else Color.WHITE)
+                if (showNotice) showHud("Fit to display")
+            }
+            FitMode.CROP -> {
+                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                cf.scaleX = 1f
+                cf.scaleY = 1f
+                fitBtn.text = "Crop"
+                fitBtn.setTextColor(ACCENT)
+                if (showNotice) showHud("Crop (Fill display)")
+            }
+            FitMode.ORIGINAL -> {
+                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                val vf = player.videoFormat
+                if (cf.width <= 0) {
+                    cf.post { applyFitMode(false) }
+                } else {
+                    val s = if (vf != null && vf.width > 0) {
+                        (vf.width.toFloat() / cf.width.toFloat()).coerceIn(0.25f, 3.6f)
+                    } else 1f
+                    cf.scaleX = s
+                    cf.scaleY = s
+                }
+                fitBtn.text = "1:1"
+                fitBtn.setTextColor(ACCENT)
+                if (showNotice) showHud("Original (1:1 pixels)")
+            }
+        }
+    }
+
     private fun refreshQualityBadge(fallbackW: Int, fallbackH: Int) {
         val vf = player.videoFormat
         val w = if (vf != null && vf.width > 0) vf.width else fallbackW
@@ -1904,6 +2091,10 @@ class MainActivity : ComponentActivity() {
         val isRemote = uri.scheme == "http" || uri.scheme == "https"
         if (!isRemote) lastBrowserWasPc = false
         manualOrientation = null
+        fitMode = FitMode.FIT
+        pinchScale = 1f
+        applyFitMode(false)
+        av1WarnedUri = null
         resetBrightnessToSystem()
         audioOnly = false
         showVideo(true)
