@@ -1831,6 +1831,28 @@ class MainActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             hint = "http://127.0.0.1:8765"
         }
+        fun connectWithCurrentUrl(fromReset: Boolean) {
+            val entered = pcClient.baseUrl
+            thread {
+                val res = pcClient.ping(1500)
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    pcConnected = res.ok
+                    pcHostName = res.host
+                    library.setPcConnected(res.ok, res.host)
+                    if (res.ok) {
+                        showPcBrowserUi()
+                    } else {
+                        val msg = when {
+                            entered.contains(":5037") -> "Port 5037 is ADB; PC Bridge uses 8765 (tap Reset USB)"
+                            fromReset -> "Reset to 127.0.0.1:8765, but PC Bridge isn't reachable yet"
+                            else -> "Still couldn't reach PC bridge"
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
         android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("PC not connected")
             .setMessage(
@@ -1840,21 +1862,12 @@ class MainActivity : ComponentActivity() {
             .setView(input)
             .setPositiveButton("Connect") { _, _ ->
                 pcClient.baseUrl = input.text.toString()
-                thread {
-                    val res = pcClient.ping(1500)
-                    runOnUiThread {
-                        pcConnected = res.ok
-                        pcHostName = res.host
-                        library.setPcConnected(res.ok, res.host)
-                        if (res.ok) {
-                            showPcBrowserUi()
-                        } else {
-                            Toast.makeText(this, "Still couldn't reach PC bridge", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
+                connectWithCurrentUrl(fromReset = false)
             }
-            .setNeutralButton("Reset USB") { _, _ -> pcClient.resetToUsbDefault() }
+            .setNeutralButton("Reset USB") { _, _ ->
+                pcClient.resetToUsbDefault()
+                connectWithCurrentUrl(fromReset = true)
+            }
             .setNegativeButton("Close", null)
             .show()
     }
