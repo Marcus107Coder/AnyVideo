@@ -2,7 +2,7 @@
   <img src="docs/icon.png" alt="AnyVideo App Icon" width="110" />
 </p>
 
-<h1 align="center">AnyVideo (v1.0)</h1>
+<h1 align="center">AnyVideo</h1>
 
 <p align="center">
   Hardware-accelerated Android video &amp; audio player built on Media3/ExoPlayer + bundled FFmpeg audio decoders, featuring an OpenGL ES 3.0 BT.2390 HDR-to-SDR tone-mapper and a zero-URL PC File Bridge for USB &amp; Wi-Fi streaming.
