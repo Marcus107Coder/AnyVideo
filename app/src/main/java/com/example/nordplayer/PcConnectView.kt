@@ -40,14 +40,14 @@ class PcConnectView(
     }
 
     private val pcNumInput = EditText(context).apply {
-        hint = "PC # (e.g. 169)"
+        hint = "PC # (169)"
         inputType = InputType.TYPE_CLASS_NUMBER
         filters = arrayOf(InputFilter.LengthFilter(3))
-        textSize = 17f
+        textSize = 15.5f
         setTextColor(Color.WHITE)
         setHintTextColor(0x66FFFFFF)
         gravity = Gravity.CENTER
-        setPadding(dp(12), dp(12), dp(12), dp(12))
+        setPadding(dp(10), dp(12), dp(10), dp(12))
         background = rounded(0x1EFFFFFF, 12, 0x33FFFFFF)
     }
 
@@ -55,11 +55,11 @@ class PcConnectView(
         hint = "6-Digit Code"
         inputType = InputType.TYPE_CLASS_NUMBER
         filters = arrayOf(InputFilter.LengthFilter(6))
-        textSize = 17f
+        textSize = 15.5f
         setTextColor(Color.WHITE)
         setHintTextColor(0x66FFFFFF)
         gravity = Gravity.CENTER
-        setPadding(dp(12), dp(12), dp(12), dp(12))
+        setPadding(dp(10), dp(12), dp(10), dp(12))
         background = rounded(0x1EFFFFFF, 12, 0x33FFFFFF)
     }
 
