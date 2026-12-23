@@ -34,7 +34,7 @@
 
 ---
 
-## Downloads (Release v1.0)
+## Downloads
 - **Android APK:** [`releases/AnyVideo-v1.0.apk`](releases/AnyVideo-v1.0.apk)
 - **Windows PC Bridge:** [`pc-bridge/AnyVideo-PC-Bridge.exe`](pc-bridge/AnyVideo-PC-Bridge.exe) (standalone `.NET 4.x`, no Python required)
 
