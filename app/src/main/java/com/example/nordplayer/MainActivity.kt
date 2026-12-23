@@ -638,15 +638,16 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(24), 0, dp(24), 0)
         }
-        val musicBadge = label("♫", 44f).apply {
+        val musicBadge = label("♫", 24f).apply {
             gravity = Gravity.CENTER
             setTextColor(ACCENT)
             background = rounded(0x26FFB300)
-            setPadding(dp(28), dp(18), dp(28), dp(18))
+            setPadding(dp(18), dp(10), dp(18), dp(10))
         }
         audioCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            setPadding(dp(24), dp(156), dp(24), dp(52))
             visibility = View.GONE
             addView(musicBadge, LinearLayout.LayoutParams(-2, -2))
             addView(audioCardTitle, LinearLayout.LayoutParams(-2, -2))
@@ -880,7 +881,8 @@ class MainActivity : ComponentActivity() {
     }.toTypedArray()
 
     private fun isLikelyAudioUri(uri: Uri, remoteName: String?): Boolean {
-        val name = (remoteName ?: uri.lastPathSegment ?: "").lowercase()
+        val rawPath = remoteName ?: uri.getQueryParameter("path") ?: uri.lastPathSegment ?: ""
+        val name = rawPath.substringAfterLast('/').substringAfterLast('\\').lowercase()
         val ext = name.substringAfterLast('.', "")
         if (ext in setOf("mp3", "flac", "m4a", "aac", "opus", "ogg", "wav", "wma", "mka", "ac3", "eac3", "ec3", "alac")) {
             return true
@@ -2485,11 +2487,7 @@ class MainActivity : ComponentActivity() {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .build()
-        requestedOrientation = if (isAudioOnlyItem) {
-            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         player.stop()
         if (isRemote) {
             thread {
@@ -2576,7 +2574,8 @@ class MainActivity : ComponentActivity() {
             ?.use { if (it.moveToFirst()) it.getString(0) else null }
     } catch (e: Exception) {
         null
-    } ?: uri.lastPathSegment ?: "Video"
+    } ?: uri.getQueryParameter("path")?.substringAfterLast('\\')?.substringAfterLast('/')
+        ?: uri.lastPathSegment ?: "Video"
 
     private fun goFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
