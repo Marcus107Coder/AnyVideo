@@ -42,6 +42,8 @@ class PcBrowserView(
     private val client: PcBridgeClient,
     private val onPlayRemote: (uri: Uri, name: String, sizeBytes: Long) -> Unit,
     private val onPickUploadFile: () -> Unit,
+    private val onSwitchPc: () -> Unit,
+    private val onAuthRequired: () -> Unit,
     private val onClose: () -> Unit
 ) : LinearLayout(context) {
 
@@ -74,6 +76,7 @@ class PcBrowserView(
         }
     }
     private val refreshBtn = iconBtn(R.drawable.ic_refresh, "Refresh") { reload() }
+    private val switchPcBtn = iconBtn(R.drawable.ic_pc_usb, "Switch PC / Connect Wi-Fi") { onSwitchPc() }
 
     private val adapter = object : BaseAdapter() {
         override fun getCount() = rows.size
@@ -154,6 +157,7 @@ class PcBrowserView(
             addView(uploadBtn, LayoutParams(dp(40), dp(40)))
             addView(mkdirBtn, LayoutParams(dp(40), dp(40)))
             addView(refreshBtn, LayoutParams(dp(40), dp(40)))
+            addView(switchPcBtn, LayoutParams(dp(40), dp(40)))
         }
         addView(header, LayoutParams(-1, -2))
         addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
@@ -215,7 +219,8 @@ class PcBrowserView(
                 post {
                     pcHost = roots.host
                     heading.text = roots.host
-                    status.text = "USB Bridge  •  Tap a drive or folder  •  Long-press for actions"
+                    val connKind = if (client.baseUrl.contains("127.0.0.1")) "USB Cable" else "Wi-Fi / Remote"
+                    status.text = "$connKind  •  Tap a drive or folder  •  Long-press for actions"
                     val listRows = mutableListOf<PcRowData>()
                     roots.shortcuts.forEach { s ->
                         listRows += PcRowData(
@@ -239,9 +244,14 @@ class PcBrowserView(
                     rows = listRows
                     adapter.notifyDataSetChanged()
                 }
+            } catch (e: PcAuthException) {
+                post {
+                    status.text = "Pairing code needed…"
+                    onAuthRequired()
+                }
             } catch (e: Exception) {
                 post {
-                    status.text = "Disconnected: ${e.message}"
+                    status.text = "Disconnected — tap the PC icon above to switch/scan"
                     rows = emptyList()
                     adapter.notifyDataSetChanged()
                 }
@@ -296,6 +306,11 @@ class PcBrowserView(
                     }
                     adapter.notifyDataSetChanged()
                     list.setSelection(0)
+                }
+            } catch (e: PcAuthException) {
+                post {
+                    status.text = "Pairing code needed…"
+                    onAuthRequired()
                 }
             } catch (e: Exception) {
                 post {
@@ -364,15 +379,20 @@ class PcBrowserView(
             .show()
 
         thread {
+            val startMs = System.currentTimeMillis()
             try {
                 work(cancel) { done, total ->
+                    val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000.0).coerceAtLeast(0.2)
+                    val mbps = (done * 8.0) / (elapsedSec * 1_000_000.0)
+                    val speedStr = if (mbps >= 1.0) String.format("%.1f Mbps", mbps) else ""
                     post {
                         if (total > 0) {
                             bar.isIndeterminate = false
                             bar.progress = ((done * 1000L) / total).toInt().coerceIn(0, 1000)
                             val d = Formatter.formatShortFileSize(context, done)
                             val t = Formatter.formatShortFileSize(context, total)
-                            pct.text = "$d / $t (${done * 100 / total}%)"
+                            val sp = if (speedStr.isNotEmpty()) "  •  $speedStr" else ""
+                            pct.text = "$d / $t (${done * 100 / total}%)$sp"
                         } else {
                             bar.isIndeterminate = true
                             pct.text = Formatter.formatShortFileSize(context, done)
@@ -384,6 +404,11 @@ class PcBrowserView(
                 post {
                     dialog.dismiss()
                     Toast.makeText(context, "Cancelled", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: PcAuthException) {
+                post {
+                    dialog.dismiss()
+                    onAuthRequired()
                 }
             } catch (e: Exception) {
                 post {

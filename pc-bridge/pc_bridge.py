@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.3"
+VERSION = "1.4"
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766
 PAIR_CODE = ""
@@ -43,7 +43,7 @@ AUDIO_EXTS = {
     ".mp3", ".flac", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".wma",
     ".mka", ".ac3", ".eac3", ".ec3", ".alac",
 }
-STREAM_CHUNK = 64 * 1024  # 64 KiB + SO_SNDBUF cap avoids multi-MB stale data on seek abort
+STREAM_CHUNK = 256 * 1024  # 256 KiB chunks for high-throughput Wi-Fi 6
 
 mimetypes.add_type("video/x-matroska", ".mkv")
 mimetypes.add_type("audio/x-matroska", ".mka")
@@ -412,6 +412,28 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if not self._require_auth(qs):
                     return
                 self._send_file(qs.get("path", ""), head_only=False)
+            elif route == "/api/speedtest":
+                if not self._require_auth(qs):
+                    return
+                mb = max(1, min(256, int(qs.get("mb", "32") or "32")))
+                total = mb * 1024 * 1024
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                zero = b"\x00" * STREAM_CHUNK
+                rem = total
+                try:
+                    while rem > 0:
+                        n = min(len(zero), rem)
+                        self.wfile.write(zero[:n] if n < len(zero) else zero)
+                        rem -= n
+                    self.wfile.flush()
+                except OSError:
+                    pass
             else:
                 send_json(self, 404, {"error": "Unknown route"})
         except PermissionError:

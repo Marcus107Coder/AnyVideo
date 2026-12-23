@@ -13,20 +13,34 @@ import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+class PcAuthException(message: String) : RuntimeException(message)
 
 data class PcPing(
     val ok: Boolean,
     val host: String = "",
     val version: String = "",
     val pairRequired: Boolean = false,
-    val authenticated: Boolean = true
+    val authenticated: Boolean = true,
+    val remoteUrl: String = ""
 )
 
-data class DiscoveredPc(val host: String, val url: String)
+data class DiscoveredPc(
+    val host: String,
+    val url: String,
+    val label: String = "Wi-Fi",
+    val quickId: String = ""
+)
 
 data class PcRootItem(
     val name: String,
@@ -61,12 +75,60 @@ class PcBridgeClient(private val context: Context) {
     var baseUrl: String
         get() = prefs.getString("base_url", DEFAULT_URL) ?: DEFAULT_URL
         set(value) {
-            val cleaned = value.trim().trimEnd('/').let {
-                if (it.startsWith("http://") || it.startsWith("https://")) it else "http://$it"
-            }
+            val cleaned = resolveTargetUrl(value)
             prefs.edit().putString("base_url", cleaned).apply()
             rememberUrl(cleaned)
         }
+
+    fun resolveTargetUrl(rawInput: String): String {
+        val s = rawInput.trim().trimEnd('/').removePrefix("#")
+        if (s.isEmpty() || s.equals("usb", ignoreCase = true)) return DEFAULT_URL
+        if (s.startsWith("http://") || s.startsWith("https://")) return s
+        val lastOctet = s.toIntOrNull()
+        if (lastOctet != null && lastOctet in 1..254) {
+            val prefix = primaryLocalSubnetPrefix()
+            if (prefix != null) return "http://$prefix$lastOctet:8765"
+        }
+        val ipOnly = s.substringBefore(':')
+        val ipParts = ipOnly.split('.')
+        val looksLikeIp = ipParts.size == 4 && ipParts.all { it.toIntOrNull() in 0..255 }
+        return when {
+            looksLikeIp && s.contains(':') -> "http://$s"
+            looksLikeIp -> "http://$s:8765"
+            s.contains(':') -> "http://$s"
+            else -> "https://$s"
+        }
+    }
+
+    private data class NetInfo(val ip: String, val broadcast: InetAddress?, val isTether: Boolean)
+
+    private fun activeLanInterfaces(): List<NetInfo> {
+        val list = mutableListOf<NetInfo>()
+        try {
+            for (ni in Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val n = ni.name.lowercase()
+                val isTether = n.contains("rndis") || n.contains("usb") || n.contains("ncm")
+                for (ia in ni.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        val o0 = ip.substringBefore('.').toIntOrNull() ?: 0
+                        val o1 = ip.substringAfter('.').substringBefore('.').toIntOrNull() ?: 0
+                        if (o0 == 100 && o1 in 64..127) continue
+                        list += NetInfo(ip, ia.broadcast, isTether)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return list
+    }
+
+    private fun primaryLocalSubnetPrefix(): String? {
+        val ip = activeLanInterfaces().firstOrNull()?.ip ?: return null
+        return ip.substringBeforeLast('.') + "."
+    }
 
     fun savedUrls(): List<String> {
         val raw = prefs.getString("recent_urls", DEFAULT_URL) ?: DEFAULT_URL
@@ -109,21 +171,25 @@ class PcBridgeClient(private val context: Context) {
         }
     }
 
-    fun discoverLanLaptops(timeoutMs: Int = 1100): List<DiscoveredPc> {
-        val found = linkedMapOf<String, DiscoveredPc>()
+    fun discoverLanLaptops(timeoutMs: Int = 1400): List<DiscoveredPc> {
+        val found = ConcurrentHashMap<String, DiscoveredPc>()
+        val ifaces = activeLanInterfaces()
+
+        // 1. Fast UDP broadcast across both 255.255.255.255 and each subnet broadcast
         try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
-                sock.soTimeout = 350
+                sock.soTimeout = 320
                 val probe = "ANYVIDEO_DISCOVER".toByteArray(Charsets.UTF_8)
-                val packet = DatagramPacket(
-                    probe,
-                    probe.size,
-                    InetAddress.getByName("255.255.255.255"),
-                    DISCOVERY_PORT
-                )
-                sock.send(packet)
-                val deadline = System.currentTimeMillis() + timeoutMs
+                val targets = linkedSetOf<InetAddress>(InetAddress.getByName("255.255.255.255"))
+                ifaces.mapNotNullTo(targets) { it.broadcast }
+                for (dst in targets) {
+                    try {
+                        sock.send(DatagramPacket(probe, probe.size, dst, DISCOVERY_PORT))
+                    } catch (_: Exception) {
+                    }
+                }
+                val deadline = System.currentTimeMillis() + minOf(550, timeoutMs)
                 val buf = ByteArray(1024)
                 while (System.currentTimeMillis() < deadline) {
                     try {
@@ -145,7 +211,13 @@ class PcBridgeClient(private val context: Context) {
                         }
                         ips.firstOrNull()?.let { ip ->
                             val url = "http://$ip:$port"
-                            found[url] = DiscoveredPc(host, url)
+                            val quick = ip.substringAfterLast('.')
+                            val label = if (ifaces.any { it.isTether && it.ip.substringBeforeLast('.') == ip.substringBeforeLast('.') }) {
+                                "USB Tethering"
+                            } else {
+                                "Same Wi-Fi"
+                            }
+                            found[url] = DiscoveredPc(host, url, label, quick)
                         }
                     } catch (_: Exception) {
                         break
@@ -154,7 +226,68 @@ class PcBridgeClient(private val context: Context) {
             }
         } catch (_: Exception) {
         }
+
+        // 2. Fallback /24 subnet HTTP probe if UDP broadcast was blocked by router
+        if (found.isEmpty() && ifaces.isNotEmpty()) {
+            val pool = Executors.newFixedThreadPool(24)
+            for (iface in ifaces.take(2)) {
+                val prefix = iface.ip.substringBeforeLast('.') + "."
+                val myHost = iface.ip.substringAfterLast('.').toIntOrNull() ?: -1
+                val kindLabel = if (iface.isTether) "USB Tethering" else "Same Wi-Fi"
+                for (last in 1..254) {
+                    if (last == myHost) continue
+                    pool.submit {
+                        val candidateIp = "$prefix$last"
+                        val url = "http://$candidateIp:8765"
+                        try {
+                            val conn = URL("$url/api/ping").openConnection() as HttpURLConnection
+                            conn.connectTimeout = 220
+                            conn.readTimeout = 280
+                            if (conn.responseCode == 200) {
+                                val body = conn.inputStream.bufferedReader().readText()
+                                val j = JSONObject(body)
+                                if (j.optBoolean("ok", false)) {
+                                    val host = j.optString("host", candidateIp)
+                                    found[url] = DiscoveredPc(host, url, kindLabel, last.toString())
+                                }
+                            }
+                            conn.disconnect()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+            pool.shutdown()
+            try {
+                pool.awaitTermination(timeoutMs.toLong().coerceAtLeast(1500L), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+            }
+            pool.shutdownNow()
+        }
         return found.values.toList()
+    }
+
+    fun measureSpeedMbps(mb: Int = 24): Double {
+        val conn = open("/api/speedtest?mb=$mb", "GET", 15_000)
+        try {
+            val code = conn.responseCode
+            if (code == 401) throw PcAuthException("Pairing code required")
+            if (code !in 200..299) throw RuntimeException(readError(conn))
+            val buf = ByteArray(512 * 1024)
+            var bytes = 0L
+            val t0 = System.nanoTime()
+            conn.inputStream.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    bytes += n
+                }
+            }
+            val sec = ((System.nanoTime() - t0) / 1_000_000_000.0).coerceAtLeast(0.001)
+            return (bytes * 8.0) / (sec * 1_000_000.0)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun fileStreamUrl(path: String): Uri {
@@ -163,15 +296,34 @@ class PcBridgeClient(private val context: Context) {
         return Uri.parse("$baseUrl/api/file?path=${enc(path)}$extra")
     }
 
-    fun ping(timeoutMs: Int = 900): PcPing = try {
-        val json = getJson("/api/ping", timeoutMs)
-        PcPing(
-            ok = json.optBoolean("ok", false),
-            host = json.optString("host", "PC"),
-            version = json.optString("version", ""),
-            pairRequired = json.optBoolean("pairRequired", false),
-            authenticated = json.optBoolean("authenticated", true)
-        )
+    fun ping(timeoutMs: Int = 900): PcPing = pingUrl(baseUrl, timeoutMs)
+
+    fun pingUrl(targetUrl: String, timeoutMs: Int = 900): PcPing = try {
+        val clean = targetUrl.trimEnd('/')
+        val conn = URL("$clean/api/ping").openConnection() as HttpURLConnection
+        conn.requestMethod = "GET"
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
+        val code = getPairCode(clean)
+        if (code.isNotEmpty()) conn.setRequestProperty("X-AnyVideo-Code", code)
+        try {
+            val status = conn.responseCode
+            val body = (if (status in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.readText().orEmpty()
+            if (status !in 200..299) PcPing(false) else {
+                val json = JSONObject(body)
+                PcPing(
+                    ok = json.optBoolean("ok", false),
+                    host = json.optString("host", "PC"),
+                    version = json.optString("version", ""),
+                    pairRequired = json.optBoolean("pairRequired", false),
+                    authenticated = json.optBoolean("authenticated", true),
+                    remoteUrl = json.optString("remoteUrl", "")
+                )
+            }
+        } finally {
+            conn.disconnect()
+        }
     } catch (_: Exception) {
         PcPing(false)
     }
@@ -234,6 +386,7 @@ class PcBridgeClient(private val context: Context) {
         val conn = open("/api/delete?path=${enc(path)}", "DELETE", 10_000)
         try {
             val code = conn.responseCode
+            if (code == 401) throw PcAuthException("Pairing code required")
             if (code !in 200..299) throw RuntimeException(readError(conn))
         } finally {
             conn.disconnect()
@@ -248,6 +401,7 @@ class PcBridgeClient(private val context: Context) {
         val conn = open("/api/file?path=${enc(entry.path)}", "GET", 15_000)
         try {
             val code = conn.responseCode
+            if (code == 401) throw PcAuthException("Pairing code required")
             if (code !in 200..299) throw RuntimeException(readError(conn))
             val total = conn.contentLengthLong.takeIf { it > 0 } ?: entry.size
             val resolver = context.contentResolver
@@ -337,6 +491,7 @@ class PcBridgeClient(private val context: Context) {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.readText().orEmpty()
+            if (code == 401) throw PcAuthException(parseError(body, code))
             if (code !in 200..299) throw RuntimeException(parseError(body, code))
             return JSONObject(body).optString("name", fileName)
         } finally {
@@ -351,7 +506,7 @@ class PcBridgeClient(private val context: Context) {
         cancel: AtomicBoolean,
         onProgress: (done: Long, total: Long) -> Unit
     ) {
-        val buf = ByteArray(256 * 1024)
+        val buf = ByteArray(1024 * 1024)
         var done = 0L
         var lastEmit = 0L
         while (true) {
@@ -389,6 +544,7 @@ class PcBridgeClient(private val context: Context) {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.readText().orEmpty()
+            if (code == 401) throw PcAuthException(parseError(body, code))
             if (code !in 200..299) throw RuntimeException(parseError(body, code))
             return JSONObject(body)
         } finally {
@@ -407,6 +563,7 @@ class PcBridgeClient(private val context: Context) {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.readText().orEmpty()
+            if (code == 401) throw PcAuthException(parseError(body, code))
             if (code !in 200..299) throw RuntimeException(parseError(body, code))
             return JSONObject(body)
         } finally {

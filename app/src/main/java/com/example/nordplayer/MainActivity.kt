@@ -648,6 +648,12 @@ class MainActivity : ComponentActivity() {
                 play(uri, remoteName = name, remoteSize = sizeBytes)
             },
             onPickUploadFile = { uploadPicker.launch(arrayOf("*/*")) },
+            onSwitchPc = { showPcDisconnectedDialog() },
+            onAuthRequired = {
+                pcAuthenticated = false
+                pcClient.clearPairCode()
+                promptPairingCode(pcHostName.ifEmpty { "PC" })
+            },
             onClose = {
                 lastBrowserWasPc = false
                 pcBrowser.visibility = View.GONE
@@ -2542,18 +2548,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openPcBrowser() {
-        if (pcConnected && pcAuthenticated) {
-            showPcBrowserUi()
-            return
-        }
-        if (pcConnected && !pcAuthenticated) {
-            promptPairingCode(pcHostName.ifEmpty { "PC" })
-            return
-        }
-        // Try an instant ping first so one tap works right after plugging in USB
-        Toast.makeText(this, "Checking PC…", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Finding your PC…", Toast.LENGTH_SHORT).show()
         thread {
-            val quick = pcClient.ping(1200)
+            var targetUrl = pcClient.baseUrl
+            var quick = pcClient.pingUrl(targetUrl, 700)
+            if (!quick.ok && targetUrl != PcBridgeClient.DEFAULT_URL) {
+                val usb = pcClient.pingUrl(PcBridgeClient.DEFAULT_URL, 500)
+                if (usb.ok) {
+                    targetUrl = PcBridgeClient.DEFAULT_URL
+                    pcClient.baseUrl = targetUrl
+                    quick = usb
+                }
+            }
+            if (!quick.ok) {
+                val lan = pcClient.discoverLanLaptops(1200)
+                if (lan.size == 1) {
+                    val only = lan[0]
+                    val lanPing = pcClient.pingUrl(only.url, 800)
+                    if (lanPing.ok) {
+                        targetUrl = only.url
+                        pcClient.baseUrl = targetUrl
+                        quick = lanPing
+                    }
+                } else if (lan.isNotEmpty()) {
+                    runOnUiThread {
+                        if (!isDestroyed) showPcDisconnectedDialog(lan)
+                    }
+                    return@thread
+                }
+            }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 pcConnected = quick.ok
@@ -2563,7 +2586,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     quick.ok && pcAuthenticated -> showPcBrowserUi()
                     quick.ok -> promptPairingCode(quick.host.ifEmpty { "PC" })
-                    else -> showPcDisconnectedDialog()
+                    else -> showPcDisconnectedDialog(emptyList())
                 }
             }
         }
@@ -2618,32 +2641,57 @@ class MainActivity : ComponentActivity() {
         pairDlg.show()
     }
 
-    private fun showPcDisconnectedDialog() {
-        val input = android.widget.EditText(this).apply {
-            setText(pcClient.baseUrl)
+    private fun showPcDisconnectedDialog(preScanned: List<DiscoveredPc> = emptyList()) {
+        val idInput = android.widget.EditText(this).apply {
+            hint = "Quick ID (e.g. 169), IP, or Remote Link"
             setTextColor(Color.WHITE)
-            hint = "http://127.0.0.1:8765"
+            setHintTextColor(0x88FFFFFF.toInt())
+            val saved = pcClient.baseUrl
+            if (saved != PcBridgeClient.DEFAULT_URL) {
+                setText(saved.removePrefix("http://").removePrefix("https://").removeSuffix(":8765"))
+            }
+        }
+        val codeInput = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            hint = "6-digit code (optional on USB)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(0x88FFFFFF.toInt())
+            val savedCode = pcClient.getPairCode()
+            if (savedCode.isNotEmpty()) setText(savedCode)
         }
         val discoveredBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(4), 0, dp(8))
         }
-        val scanStatus = label("Scanning Wi-Fi for laptops…", 12f).apply {
-            alpha = 0.7f
-            setPadding(0, dp(4), 0, dp(4))
+        val scanStatus = label("Scanning Same Wi-Fi & USB…", 12.5f).apply {
+            setTextColor(ACCENT)
+            setPadding(0, dp(2), 0, dp(6))
         }
         discoveredBox.addView(scanStatus)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
-            addView(input)
             addView(discoveredBox)
+            addView(label("Quick Connect (No URL needed):", 12f).apply {
+                alpha = 0.75f
+                setPadding(0, dp(6), 0, dp(2))
+            })
+            addView(idInput)
+            addView(codeInput)
+            addView(label("• Same Wi-Fi / USB Tethering: no USB debugging needed.\n• Different Wi-Fi: enter Tailscale IP (100.x) or Cloudflare link.", 11f).apply {
+                alpha = 0.55f
+                setPadding(0, dp(8), 0, dp(2))
+            })
         }
         lateinit var dlg: android.app.AlertDialog
-        fun connectWithUrl(url: String, fromReset: Boolean) {
-            pcClient.baseUrl = url
+        fun connectWithTarget(rawTarget: String, optionalCode: String) {
+            val resolved = pcClient.resolveTargetUrl(rawTarget)
+            pcClient.baseUrl = resolved
+            val trimmedCode = optionalCode.trim()
+            if (trimmedCode.isNotEmpty()) pcClient.setPairCode(trimmedCode, resolved)
             thread {
-                val res = pcClient.ping(1500)
+                val res = pcClient.pingUrl(resolved, 1600)
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
                     pcConnected = res.ok
@@ -2659,14 +2707,11 @@ class MainActivity : ComponentActivity() {
                             if (dlg.isShowing) dlg.dismiss()
                             promptPairingCode(res.host.ifEmpty { "PC" })
                         }
-                        else -> {
-                            val msg = when {
-                                url.contains(":5037") -> "Port 5037 is ADB; PC Bridge uses 8765 (tap Reset USB)"
-                                fromReset -> "Reset to 127.0.0.1:8765, but PC Bridge isn't reachable yet"
-                                else -> "Couldn't reach $url"
-                            }
-                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                        }
+                        else -> Toast.makeText(
+                            this,
+                            "Could not reach PC ($resolved). Make sure AnyVideo PC Bridge is running.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
@@ -2674,62 +2719,75 @@ class MainActivity : ComponentActivity() {
         fun renderCandidates(lan: List<DiscoveredPc>) {
             discoveredBox.removeAllViews()
             if (lan.isNotEmpty()) {
-                discoveredBox.addView(label("Nearby Wi-Fi laptops (tap to connect):", 12f).apply {
+                discoveredBox.addView(label("Nearby PCs (tap to connect):", 12f).apply {
                     setTextColor(ACCENT)
-                    setPadding(0, dp(4), 0, dp(4))
+                    setPadding(0, dp(2), 0, dp(4))
                 })
                 for (p in lan) {
-                    val row = label("• ${p.host}  (${p.url})", 13f).apply {
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        background = rounded(0x26FFFFFF)
+                    val qTag = if (p.quickId.isNotEmpty()) "  •  #${p.quickId}" else ""
+                    val row = label("💻  ${p.host}  (${p.label}$qTag)", 13.5f).apply {
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = rounded(0x28FFB300)
+                        setTextColor(Color.WHITE)
                         setOnClickListener {
-                            input.setText(p.url)
-                            connectWithUrl(p.url, fromReset = false)
+                            connectWithTarget(p.url, codeInput.text.toString())
                         }
                     }
                     discoveredBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
                 }
             } else {
-                discoveredBox.addView(label("No Wi-Fi laptops found yet (run AnyVideo-PC-Bridge.exe on any laptop).", 11.5f).apply {
-                    alpha = 0.65f
-                    setPadding(0, dp(4), 0, dp(4))
+                discoveredBox.addView(label("No Wi-Fi PCs detected yet. Run AnyVideo-PC-Bridge.exe on your PC.", 11.5f).apply {
+                    alpha = 0.7f
+                    setPadding(0, dp(2), 0, dp(4))
                 })
             }
             val recent = pcClient.savedUrls().filter { u -> lan.none { it.url == u } }
             if (recent.isNotEmpty()) {
-                discoveredBox.addView(label("Saved / USB:", 11.5f).apply {
-                    alpha = 0.6f
-                    setPadding(0, dp(8), 0, dp(2))
-                })
-                for (u in recent.take(3)) {
-                    val row = label(if (u == PcBridgeClient.DEFAULT_URL) "• USB Cable ($u)" else "• $u", 12.5f).apply {
-                        setPadding(dp(10), dp(6), dp(10), dp(6))
-                        setOnClickListener {
-                            input.setText(u)
-                            connectWithUrl(u, fromReset = false)
-                        }
+                for (u in recent.take(2)) {
+                    val title = if (u == PcBridgeClient.DEFAULT_URL) "🔌  USB Cable" else "🕘  ${u.removePrefix("http://").removePrefix("https://").removeSuffix(":8765")}"
+                    val row = label(title, 12.5f).apply {
+                        setPadding(dp(10), dp(7), dp(10), dp(7))
+                        background = rounded(0x18FFFFFF)
+                        setOnClickListener { connectWithTarget(u, codeInput.text.toString()) }
                     }
-                    discoveredBox.addView(row)
+                    discoveredBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
                 }
             }
         }
         dlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("PC not connected")
-            .setMessage(
-                "On any Windows PC, copy the pc-bridge folder and run AnyVideo-PC-Bridge.exe (no Python needed) for both USB and Wi-Fi:"
-            )
+            .setTitle("Connect to PC")
             .setView(container)
-            .setPositiveButton("Connect") { _, _ ->
-                connectWithUrl(input.text.toString(), fromReset = false)
-            }
-            .setNeutralButton("Reset USB") { _, _ ->
-                pcClient.resetToUsbDefault()
-                connectWithUrl(PcBridgeClient.DEFAULT_URL, fromReset = true)
-            }
+            .setPositiveButton("Connect", null)
+            .setNeutralButton("Speed Test", null)
             .setNegativeButton("Close", null)
-            .show()
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                connectWithTarget(idInput.text.toString(), codeInput.text.toString())
+            }
+            dlg.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val target = pcClient.resolveTargetUrl(idInput.text.toString())
+                pcClient.baseUrl = target
+                val c = codeInput.text.toString().trim()
+                if (c.isNotEmpty()) pcClient.setPairCode(c, target)
+                Toast.makeText(this, "Testing Wi-Fi/USB speed…", Toast.LENGTH_SHORT).show()
+                thread {
+                    val msg = try {
+                        val mbps = pcClient.measureSpeedMbps(24)
+                        "Speed: ${String.format(Locale.US, "%.1f", mbps)} Mbps (${String.format(Locale.US, "%.1f", mbps / 8.0)} MB/s)"
+                    } catch (e: Exception) {
+                        "Speed test failed: ${e.message}"
+                    }
+                    runOnUiThread {
+                        if (!isDestroyed) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        dlg.show()
+        if (preScanned.isNotEmpty()) renderCandidates(preScanned)
         thread {
-            val found = pcClient.discoverLanLaptops(1200)
+            val found = pcClient.discoverLanLaptops(1800)
             runOnUiThread {
                 if (!isDestroyed && dlg.isShowing) renderCandidates(found)
             }
@@ -2833,7 +2891,12 @@ class MainActivity : ComponentActivity() {
                         .setReadTimeoutMs(30_000)
                         .setAllowCrossProtocolRedirects(true)
                     val factory: DataSource.Factory = DataSource.Factory {
-                        val chunked = ChunkedHttpDataSource(httpFactory.createDataSource())
+                        val isUsbLoopback = uri.host == "127.0.0.1"
+                        val chunked = ChunkedHttpDataSource(
+                            httpFactory.createDataSource(),
+                            initialChunkBytes = if (isUsbLoopback) 256L * 1024L else 512L * 1024L,
+                            streamChunkBytes = if (isUsbLoopback) 2L * 1024L * 1024L else 16L * 1024L * 1024L
+                        )
                         if (analysis.patches.isNotEmpty()) PatchedDataSource(chunked, analysis.patches) else chunked
                     }
                     val extractors = DefaultExtractorsFactory()

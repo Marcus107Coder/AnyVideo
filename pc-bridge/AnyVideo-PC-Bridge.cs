@@ -1,28 +1,42 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 namespace AnyVideoBridge
 {
     internal static class Program
     {
-        private const string Version = "1.3";
+        private const string Version = "1.4";
         private const int DefaultPort = 8765;
         private const int DiscoveryPort = 8766;
-        private const int StreamChunk = 64 * 1024;
+        private const int StreamChunk = 256 * 1024; // 256 KiB chunks for high-throughput Wi-Fi 6
+        private const int SocketBuf = 1024 * 1024;   // 1 MiB TCP send/recv buffers
 
         private static string _pairCode = "";
         private static bool _pairRequired = true;
         private static int _port = DefaultPort;
         private static bool _lanMode = true;
+        private static bool _trayMode = false;
+        private static string _tunnelUrl = "";
+        private static Process _tunnelProc = null;
+        private static readonly object CodeLock = new object();
         private static readonly ManualResetEventSlim StopEvent = new ManualResetEventSlim(false);
+        private static TcpListener _listener = null;
+        private static NotifyIcon _trayIcon = null;
+        private static ToolStripMenuItem _codeMenu = null;
+        private static ToolStripMenuItem _startupMenu = null;
+        private static ToolStripMenuItem _remoteMenu = null;
 
         private static readonly HashSet<string> VideoExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -36,46 +50,49 @@ namespace AnyVideoBridge
             ".mka", ".ac3", ".eac3", ".ec3", ".alac"
         };
 
+        [STAThread]
         private static int Main(string[] args)
         {
             string host = "0.0.0.0";
+            bool installStartup = false;
+            bool uninstallStartup = false;
+            bool noTray = false;
+
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
-                if (a == "--usb-only")
-                {
-                    host = "127.0.0.1";
-                }
-                else if (a == "--host" && i + 1 < args.Length)
-                {
-                    host = args[++i];
-                }
+                if (a == "--usb-only") host = "127.0.0.1";
+                else if (a == "--host" && i + 1 < args.Length) host = args[++i];
                 else if (a == "--port" && i + 1 < args.Length)
                 {
                     int p;
                     if (int.TryParse(args[++i], out p) && p > 0 && p <= 65535) _port = p;
                 }
-                else if (a == "--code" && i + 1 < args.Length)
-                {
-                    _pairCode = args[++i].Trim();
-                }
-                else if (a == "--no-pair")
-                {
-                    _pairRequired = false;
-                }
+                else if (a == "--code" && i + 1 < args.Length) _pairCode = args[++i].Trim();
+                else if (a == "--no-pair") _pairRequired = false;
+                else if (a == "--tray") _trayMode = true;
+                else if (a == "--no-tray") noTray = true;
+                else if (a == "--install-startup") installStartup = true;
+                else if (a == "--uninstall-startup") uninstallStartup = true;
             }
 
-            if (string.IsNullOrEmpty(_pairCode))
+            if (installStartup)
             {
-                byte[] bytes = new byte[4];
-                using (var rng = RandomNumberGenerator.Create())
+                InstallStartupShortcut();
+                if (!_trayMode)
                 {
-                    rng.GetBytes(bytes);
+                    Console.WriteLine("Auto-start at Windows login enabled (System Tray).");
+                    return 0;
                 }
-                uint num = BitConverter.ToUInt32(bytes, 0) % 1000000u;
-                _pairCode = num.ToString("D6", CultureInfo.InvariantCulture);
+            }
+            if (uninstallStartup)
+            {
+                RemoveStartupShortcut();
+                Console.WriteLine("Auto-start removed.");
+                return 0;
             }
 
+            _pairCode = LoadOrCreatePairCode(_pairCode);
             _lanMode = (host == "0.0.0.0");
             IPAddress bindAddr = _lanMode ? IPAddress.Any : IPAddress.Loopback;
 
@@ -87,10 +104,6 @@ namespace AnyVideoBridge
                 adbThread.IsBackground = true;
                 adbThread.Start();
             }
-            else
-            {
-                Console.WriteLine("[USB] adb.exe not found - Wi-Fi mode still works, or place adb.exe beside this .exe for USB.");
-            }
 
             if (_lanMode)
             {
@@ -99,77 +112,399 @@ namespace AnyVideoBridge
                 udpThread.Start();
             }
 
-            TcpListener listener = new TcpListener(bindAddr, _port);
-            listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            listener.Server.NoDelay = true;
+            _listener = new TcpListener(bindAddr, _port);
+            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _listener.Server.NoDelay = true;
+            _listener.Server.SendBufferSize = SocketBuf;
+            _listener.Server.ReceiveBufferSize = SocketBuf;
             try
             {
-                listener.Start(64);
+                _listener.Start(128);
             }
             catch (SocketException ex)
             {
-                Console.WriteLine("Could not bind port " + _port + ": " + ex.Message);
-                Console.WriteLine("Another PC Bridge may already be running.");
+                if (!_trayMode)
+                {
+                    Console.WriteLine("Could not bind port " + _port + ": " + ex.Message);
+                    Console.WriteLine("Another AnyVideo PC Bridge instance is already running.");
+                }
                 return 1;
             }
 
-            Console.Title = "AnyVideo PC Bridge v" + Version + " - Code " + _pairCode;
-            Console.WriteLine("============================================================");
-            Console.WriteLine("  AnyVideo PC Bridge v" + Version + " (Native Windows)");
-            Console.WriteLine("  PC Name : " + Environment.MachineName);
-            Console.WriteLine("  Listening: http://" + host + ":" + _port);
-            if (_lanMode)
+            Thread acceptThread = new Thread(AcceptLoop);
+            acceptThread.IsBackground = true;
+            acceptThread.Start();
+
+            if (!_trayMode)
             {
-                foreach (string ip in LocalLanIps())
-                {
-                    Console.WriteLine("  [Wi-Fi] http://" + ip + ":" + _port);
-                }
-                if (_pairRequired)
-                {
-                    Console.WriteLine("  [Wi-Fi] 6-Digit Pairing Code (unlimited tries): " + _pairCode);
-                }
+                try { Console.Title = "AnyVideo PC Bridge v" + Version + " - Code " + _pairCode; } catch { }
+                PrintBanner(host);
             }
-            Console.WriteLine("  [USB]   Plug in USB cable (no pairing code needed).");
-            Console.WriteLine("============================================================");
-            Console.WriteLine("Keep this window open while streaming. Press Ctrl+C to stop.\n");
+
+            if (_trayMode || (!noTray && Environment.UserInteractive))
+            {
+                if (_trayMode)
+                {
+                    RunTrayLoop(adb);
+                    return 0;
+                }
+                Thread uiThread = new Thread(delegate () { RunTrayLoop(null); });
+                uiThread.SetApartmentState(ApartmentState.STA);
+                uiThread.IsBackground = true;
+                uiThread.Start();
+            }
 
             Console.CancelKeyPress += delegate (object sender, ConsoleCancelEventArgs e)
             {
                 e.Cancel = true;
-                StopEvent.Set();
-                try { listener.Stop(); } catch { }
+                ShutdownAll(adb);
             };
 
-            try
+            StopEvent.Wait();
+            ShutdownAll(adb);
+            return 0;
+        }
+
+        private static void PrintBanner(string host)
+        {
+            var lanIps = LocalLanIps();
+            var tsIps = TailscaleIps();
+            Console.WriteLine("============================================================");
+            Console.WriteLine("  AnyVideo PC Bridge v" + Version + " (High-Speed HTTP/1.1 Keep-Alive)");
+            Console.WriteLine("  PC Name : " + Environment.MachineName);
+            Console.WriteLine("  Bind    : http://" + host + ":" + _port);
+            if (_lanMode)
             {
-                while (!StopEvent.IsSet)
+                foreach (string ip in lanIps)
                 {
-                    TcpClient client;
-                    try
-                    {
-                        client = listener.AcceptTcpClient();
-                    }
-                    catch (SocketException)
-                    {
-                        break;
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        break;
-                    }
-                    ThreadPool.QueueUserWorkItem(delegate (object state)
-                    {
-                        HandleClient((TcpClient)state);
-                    }, client);
+                    string lastOctet = ip.Contains(".") ? ip.Substring(ip.LastIndexOf('.') + 1) : ip;
+                    Console.WriteLine("  [Wi-Fi] #" + lastOctet + "  (" + ip + ":" + _port + ")");
+                }
+                foreach (string tip in tsIps)
+                {
+                    Console.WriteLine("  [Diff Wi-Fi / Tailscale] " + tip + ":" + _port);
+                }
+                if (_pairRequired)
+                {
+                    Console.WriteLine("  [Code]  6-Digit Pairing Code (unlimited tries): " + _pairCode);
                 }
             }
-            finally
+            Console.WriteLine("  [USB]   Cable / USB Tethering works with NO USB Debugging over Wi-Fi/Tether.");
+            Console.WriteLine("============================================================");
+            Console.WriteLine("Running in background tray too. Press Ctrl+C to stop.\n");
+        }
+
+        private static void RunTrayLoop(string adbToClean)
+        {
+            try
             {
-                StopEvent.Set();
-                try { listener.Stop(); } catch { }
-                if (adb != null) RemoveAdbReverse(adb);
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                var menu = new ContextMenuStrip();
+
+                var headerItem = new ToolStripMenuItem("AnyVideo PC Bridge v" + Version + " (" + Environment.MachineName + ")");
+                headerItem.Enabled = false;
+                menu.Items.Add(headerItem);
+
+                _codeMenu = new ToolStripMenuItem(FormatTraySummary());
+                _codeMenu.Click += delegate
+                {
+                    try { Clipboard.SetText(_pairCode); } catch { }
+                    ShowBalloon("Copied Pairing Code", FormatTraySummary());
+                };
+                menu.Items.Add(_codeMenu);
+
+                var newCodeItem = new ToolStripMenuItem("Generate New Pairing Code");
+                newCodeItem.Click += delegate
+                {
+                    lock (CodeLock)
+                    {
+                        _pairCode = GenerateRandom6Code();
+                        SavePairCode(_pairCode);
+                    }
+                    if (_codeMenu != null) _codeMenu.Text = FormatTraySummary();
+                    if (_trayIcon != null) _trayIcon.Text = "AnyVideo Bridge • Code " + _pairCode;
+                    ShowBalloon("New Pairing Code", FormatTraySummary());
+                };
+                menu.Items.Add(newCodeItem);
+
+                menu.Items.Add(new ToolStripSeparator());
+
+                _startupMenu = new ToolStripMenuItem(IsStartupEnabled() ? "Auto-Start at Windows Login (ON)" : "Enable Auto-Start at Windows Login");
+                _startupMenu.Click += delegate
+                {
+                    if (IsStartupEnabled())
+                    {
+                        RemoveStartupShortcut();
+                        _startupMenu.Text = "Enable Auto-Start at Windows Login";
+                        ShowBalloon("AnyVideo Auto-Start", "Disabled auto-start on Windows sign-in.");
+                    }
+                    else
+                    {
+                        InstallStartupShortcut();
+                        _startupMenu.Text = "Auto-Start at Windows Login (ON)";
+                        ShowBalloon("AnyVideo Auto-Start", "Enabled! AnyVideo Bridge will run quietly whenever Windows starts.");
+                    }
+                };
+                menu.Items.Add(_startupMenu);
+
+                _remoteMenu = new ToolStripMenuItem("Different Wi-Fi / Remote Access...");
+                _remoteMenu.Click += delegate { HandleRemoteTunnelClick(); };
+                menu.Items.Add(_remoteMenu);
+
+                menu.Items.Add(new ToolStripSeparator());
+
+                var exitItem = new ToolStripMenuItem("Exit Bridge");
+                exitItem.Click += delegate
+                {
+                    ShutdownAll(adbToClean);
+                    Application.ExitThread();
+                };
+                menu.Items.Add(exitItem);
+
+                _trayIcon = new NotifyIcon();
+                _trayIcon.Icon = CreateTrayIcon();
+                _trayIcon.Text = "AnyVideo Bridge • Code " + _pairCode;
+                _trayIcon.ContextMenuStrip = menu;
+                _trayIcon.Visible = true;
+                _trayIcon.DoubleClick += delegate
+                {
+                    ShowBalloon("AnyVideo PC Bridge Online", FormatTraySummary());
+                };
+
+                Application.Run();
             }
-            return 0;
+            catch { }
+        }
+
+        private static string FormatTraySummary()
+        {
+            var ips = LocalLanIps();
+            string q = ips.Count > 0 && ips[0].Contains(".") ? ("#" + ips[0].Substring(ips[0].LastIndexOf('.') + 1) + " • ") : "";
+            string rem = string.IsNullOrEmpty(_tunnelUrl) ? "" : (" | Remote ready");
+            return q + "Code: " + _pairCode + rem;
+        }
+
+        private static void ShowBalloon(string title, string text)
+        {
+            try
+            {
+                if (_trayIcon != null) _trayIcon.ShowBalloonTip(3500, title, text, ToolTipIcon.Info);
+            }
+            catch { }
+        }
+
+        private static Icon CreateTrayIcon()
+        {
+            try
+            {
+                using (var bmp = new Bitmap(32, 32))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var bg = new SolidBrush(Color.FromArgb(20, 23, 32)))
+                        g.FillEllipse(bg, 1, 1, 30, 30);
+                    using (var pen = new Pen(Color.FromArgb(255, 179, 0), 2.5f))
+                        g.DrawEllipse(pen, 2, 2, 28, 28);
+                    using (var play = new SolidBrush(Color.FromArgb(255, 179, 0)))
+                        g.FillPolygon(play, new Point[] { new Point(12, 9), new Point(23, 16), new Point(12, 23) });
+                    return Icon.FromHandle(bmp.GetHicon());
+                }
+            }
+            catch
+            {
+                return SystemIcons.Application;
+            }
+        }
+
+        private static void HandleRemoteTunnelClick()
+        {
+            var tsIps = TailscaleIps();
+            if (tsIps.Count > 0)
+            {
+                string addr = tsIps[0] + ":" + _port;
+                try { Clipboard.SetText(addr); } catch { }
+                MessageBox.Show(
+                    "Tailscale detected!\n\nOn any other Wi-Fi or 5G (with Tailscale app active on phone), enter in AnyVideo:\n\n"
+                    + addr + "\nPairing Code: " + _pairCode + "\n\n(Address copied to clipboard)",
+                    "AnyVideo Different Wi-Fi (Tailscale)",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information
+                );
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(_tunnelUrl))
+            {
+                try { Clipboard.SetText(_tunnelUrl); } catch { }
+                MessageBox.Show(
+                    "Remote Cloudflare Tunnel is ACTIVE:\n\n" + _tunnelUrl + "\nPairing Code: " + _pairCode + "\n\n(Copied to clipboard)",
+                    "AnyVideo Remote Tunnel",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information
+                );
+                return;
+            }
+
+            string cf = FindExe("cloudflared.exe");
+            if (cf != null)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(cf, "tunnel --url http://127.0.0.1:" + _port + " --no-autoupdate");
+                    psi.CreateNoWindow = true;
+                    psi.UseShellExecute = false;
+                    psi.RedirectStandardError = true;
+                    psi.RedirectStandardOutput = true;
+                    _tunnelProc = Process.Start(psi);
+                    if (_tunnelProc != null)
+                    {
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            try
+                            {
+                                string line;
+                                while ((line = _tunnelProc.StandardError.ReadLine()) != null)
+                                {
+                                    int idx = line.IndexOf("https://", StringComparison.OrdinalIgnoreCase);
+                                    if (idx >= 0 && line.IndexOf("trycloudflare.com", idx, StringComparison.OrdinalIgnoreCase) > 0)
+                                    {
+                                        int end = idx;
+                                        while (end < line.Length && !char.IsWhiteSpace(line[end])) end++;
+                                        _tunnelUrl = line.Substring(idx, end - idx).Trim();
+                                        if (_codeMenu != null) _codeMenu.Text = FormatTraySummary();
+                                        ShowBalloon("Remote Link Ready!", _tunnelUrl + " (Code " + _pairCode + ")");
+                                        break;
+                                    }
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                    ShowBalloon("Starting Remote Tunnel", "Waiting for Cloudflare quick URL...");
+                    return;
+                }
+                catch { }
+            }
+
+            MessageBox.Show(
+                "To stream when phone and PC are on DIFFERENT Wi-Fi networks or Mobile Data:\n\n"
+                + "Option 1 (Best speed, private): Install free Tailscale on both PC & phone — then enter your PC's 100.x.y.z IP + Pairing Code " + _pairCode + ".\n\n"
+                + "Option 2 (Instant link): Place cloudflared.exe in this folder and click this option again.",
+                "AnyVideo — Different Wi-Fi Setup",
+                MessageBoxButtons.OK, MessageBoxIcon.Information
+            );
+        }
+
+        private static string StartupShortcutPath()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                "AnyVideo-PC-Bridge.lnk"
+            );
+        }
+
+        private static bool IsStartupEnabled()
+        {
+            return File.Exists(StartupShortcutPath());
+        }
+
+        private static void InstallStartupShortcut()
+        {
+            try
+            {
+                string oldLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "NordPlayer-PC-Bridge.lnk");
+                if (File.Exists(oldLnk)) File.Delete(oldLnk);
+                string lnk = StartupShortcutPath();
+                string exe = Application.ExecutablePath;
+                string dir = Path.GetDirectoryName(exe) ?? "";
+                string ps = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('" + lnk.Replace("'", "''") + "');"
+                    + "$s.TargetPath='" + exe.Replace("'", "''") + "';"
+                    + "$s.Arguments='--host 0.0.0.0 --tray';"
+                    + "$s.WorkingDirectory='" + dir.Replace("'", "''") + "';"
+                    + "$s.WindowStyle=7;$s.Save()";
+                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(5000);
+                }
+            }
+            catch { }
+        }
+
+        private static void RemoveStartupShortcut()
+        {
+            try
+            {
+                string lnk = StartupShortcutPath();
+                if (File.Exists(lnk)) File.Delete(lnk);
+            }
+            catch { }
+        }
+
+        private static string LoadOrCreatePairCode(string explicitCode)
+        {
+            if (!string.IsNullOrEmpty(explicitCode)) return explicitCode;
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AnyVideo");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "bridge_code.txt");
+                if (File.Exists(path))
+                {
+                    string saved = File.ReadAllText(path).Trim();
+                    if (saved.Length == 6) return saved;
+                }
+                string created = GenerateRandom6Code();
+                File.WriteAllText(path, created);
+                return created;
+            }
+            catch
+            {
+                return GenerateRandom6Code();
+            }
+        }
+
+        private static void SavePairCode(string code)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AnyVideo");
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, "bridge_code.txt"), code);
+            }
+            catch { }
+        }
+
+        private static string GenerateRandom6Code()
+        {
+            byte[] bytes = new byte[4];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+            uint num = BitConverter.ToUInt32(bytes, 0) % 1000000u;
+            return num.ToString("D6", CultureInfo.InvariantCulture);
+        }
+
+        private static void AcceptLoop()
+        {
+            while (!StopEvent.IsSet)
+            {
+                TcpClient client;
+                try
+                {
+                    client = _listener.AcceptTcpClient();
+                }
+                catch { break; }
+                ThreadPool.QueueUserWorkItem(delegate (object state) { HandleClient((TcpClient)state); }, client);
+            }
+        }
+
+        private static void ShutdownAll(string adb)
+        {
+            StopEvent.Set();
+            try { if (_listener != null) _listener.Stop(); } catch { }
+            try { if (_tunnelProc != null && !_tunnelProc.HasExited) _tunnelProc.Kill(); } catch { }
+            try { if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); } } catch { }
+            if (adb != null) RemoveAdbReverse(adb);
         }
 
         private static void HandleClient(TcpClient client)
@@ -181,191 +516,199 @@ namespace AnyVideoBridge
                     client.NoDelay = true;
                     client.ReceiveTimeout = 30000;
                     client.SendTimeout = 60000;
+                    client.SendBufferSize = SocketBuf;
+                    client.ReceiveBufferSize = SocketBuf;
                     var remoteEp = client.Client.RemoteEndPoint as IPEndPoint;
                     string remoteIp = remoteEp != null ? remoteEp.Address.ToString() : "";
                     NetworkStream net = client.GetStream();
 
-                    string reqLine = ReadLineAscii(net, 16384);
-                    if (string.IsNullOrEmpty(reqLine)) return;
-                    string[] parts = reqLine.Split(' ');
-                    if (parts.Length < 2) return;
-                    string method = parts[0].ToUpperInvariant();
-                    string rawTarget = parts[1];
-
-                    var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    while (true)
+                    // HTTP/1.1 Keep-Alive loop eliminates TCP slow-start across chunked streams and folder opens
+                    while (!StopEvent.IsSet)
                     {
-                        string hline = ReadLineAscii(net, 16384);
-                        if (hline == null || hline.Length == 0) break;
-                        int col = hline.IndexOf(':');
-                        if (col > 0)
-                        {
-                            headers[hline.Substring(0, col).Trim()] = hline.Substring(col + 1).Trim();
-                        }
-                    }
+                        string reqLine = ReadLineAscii(net, 16384);
+                        if (string.IsNullOrEmpty(reqLine)) break;
+                        string[] parts = reqLine.Split(' ');
+                        if (parts.Length < 2) break;
+                        string method = parts[0].ToUpperInvariant();
+                        string rawTarget = parts[1];
+                        string proto = parts.Length >= 3 ? parts[2].ToUpperInvariant() : "HTTP/1.1";
 
-                    string route;
-                    Dictionary<string, string> qs;
-                    ParseTarget(rawTarget, out route, out qs);
+                        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        while (true)
+                        {
+                            string hline = ReadLineAscii(net, 16384);
+                            if (hline == null || hline.Length == 0) break;
+                            int col = hline.IndexOf(':');
+                            if (col > 0) headers[hline.Substring(0, col).Trim()] = hline.Substring(col + 1).Trim();
+                        }
 
-                    if (route != "/api/ping")
-                    {
-                        Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + remoteIp + " " + method + " " + route);
-                    }
+                        string connHdr;
+                        headers.TryGetValue("Connection", out connHdr);
+                        bool keepAlive = proto != "HTTP/1.0" &&
+                            !string.Equals((connHdr ?? "").Trim(), "close", StringComparison.OrdinalIgnoreCase);
 
-                    bool isLoopback = IsLoopbackIp(remoteIp);
-                    bool authorized = IsAuthorized(isLoopback, headers, qs);
+                        string route;
+                        Dictionary<string, string> qs;
+                        ParseTarget(rawTarget, out route, out qs);
 
-                    if (method == "HEAD")
-                    {
-                        if (route == "/api/file")
-                        {
-                            if (!authorized) { SendEmptyStatus(net, 401, "Unauthorized"); return; }
-                            string p; qs.TryGetValue("path", out p);
-                            SendFile(net, client.Client, p ?? "", headers, true);
-                        }
-                        else
-                        {
-                            SendJson(net, 404, "{\"error\":\"Not found\"}");
-                        }
-                        return;
-                    }
+                        bool isLoopback = IsLoopbackIp(remoteIp);
+                        bool authorized = IsAuthorized(isLoopback, headers, qs);
+                        bool streamClean = true;
 
-                    if (method == "GET")
-                    {
-                        if (route == "/api/ping")
+                        if (method == "HEAD")
                         {
-                            bool pairNeeded = _pairRequired && !isLoopback;
-                            string json = "{"
-                                + "\"ok\":true,"
-                                + "\"host\":" + JsonStr(Environment.MachineName) + ","
-                                + "\"platform\":\"win32\","
-                                + "\"version\":" + JsonStr(Version) + ","
-                                + "\"pairRequired\":" + (pairNeeded ? "true" : "false") + ","
-                                + "\"authenticated\":" + (authorized ? "true" : "false")
-                                + "}";
-                            SendJson(net, 200, json);
-                        }
-                        else if (route == "/api/roots")
-                        {
-                            if (!authorized) { SendJson(net, 401, "{\"error\":\"Pairing code required\"}"); return; }
-                            SendJson(net, 200, BuildRootsJson());
-                        }
-                        else if (route == "/api/list")
-                        {
-                            if (!authorized) { SendJson(net, 401, "{\"error\":\"Pairing code required\"}"); return; }
-                            string p; qs.TryGetValue("path", out p);
-                            HandleList(net, p ?? "");
-                        }
-                        else if (route == "/api/file")
-                        {
-                            if (!authorized) { SendJson(net, 401, "{\"error\":\"Pairing code required\"}"); return; }
-                            string p; qs.TryGetValue("path", out p);
-                            SendFile(net, client.Client, p ?? "", headers, false);
-                        }
-                        else
-                        {
-                            SendJson(net, 404, "{\"error\":\"Unknown route\"}");
-                        }
-                        return;
-                    }
-
-                    if (method == "PUT" || method == "POST")
-                    {
-                        if (route == "/api/pair" && method == "POST")
-                        {
-                            byte[] bodyBytes = ReadBody(net, headers);
-                            string code = ExtractJsonString(Encoding.UTF8.GetString(bodyBytes), "code").Trim();
-                            if (!_pairRequired || string.IsNullOrEmpty(_pairCode) || FixedTimeEquals(code, _pairCode))
+                            if (route == "/api/file")
                             {
-                                SendJson(net, 200, "{\"ok\":true,\"host\":" + JsonStr(Environment.MachineName) + "}");
+                                if (!authorized) { SendEmptyStatus(net, 401, "Unauthorized", keepAlive); }
+                                else { string p; qs.TryGetValue("path", out p); streamClean = SendFile(net, p ?? "", headers, true, keepAlive); }
                             }
                             else
                             {
-                                SendJson(net, 403, "{\"ok\":false,\"error\":\"Wrong pairing code\"}");
+                                SendJson(net, 404, "{\"error\":\"Not found\"}", keepAlive);
                             }
-                            return;
                         }
-                        if (!authorized) { SendJson(net, 401, "{\"error\":\"Pairing code required\"}"); return; }
-                        if (route == "/api/upload")
+                        else if (method == "GET")
                         {
-                            HandleUpload(net, qs, headers);
-                            return;
-                        }
-                        if (method == "POST")
-                        {
-                            byte[] bodyBytes = ReadBody(net, headers);
-                            string bodyStr = Encoding.UTF8.GetString(bodyBytes);
-                            if (route == "/api/mkdir")
+                            if (route == "/api/ping")
                             {
-                                string parent = ExtractJsonString(bodyStr, "path");
-                                string name = Path.GetFileName(ExtractJsonString(bodyStr, "name").Trim());
-                                if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent) || string.IsNullOrEmpty(name))
-                                {
-                                    SendJson(net, 400, "{\"error\":\"Invalid folder path or name\"}");
-                                    return;
-                                }
-                                string dest = Path.Combine(parent, name);
-                                Directory.CreateDirectory(dest);
-                                SendJson(net, 200, "{\"ok\":true,\"path\":" + JsonStr(dest) + "}");
-                                return;
+                                bool pairNeeded = _pairRequired && !isLoopback;
+                                string json = "{"
+                                    + "\"ok\":true,"
+                                    + "\"host\":" + JsonStr(Environment.MachineName) + ","
+                                    + "\"platform\":\"win32\","
+                                    + "\"version\":" + JsonStr(Version) + ","
+                                    + "\"pairRequired\":" + (pairNeeded ? "true" : "false") + ","
+                                    + "\"authenticated\":" + (authorized ? "true" : "false") + ","
+                                    + "\"remoteUrl\":" + JsonStr(_tunnelUrl)
+                                    + "}";
+                                SendJson(net, 200, json, keepAlive);
                             }
-                            if (route == "/api/rename")
+                            else if (route == "/api/roots")
                             {
-                                string target = ExtractJsonString(bodyStr, "path");
-                                string newName = Path.GetFileName(ExtractJsonString(bodyStr, "newName").Trim());
-                                if (string.IsNullOrEmpty(target) || (!File.Exists(target) && !Directory.Exists(target)) || string.IsNullOrEmpty(newName))
-                                {
-                                    SendJson(net, 400, "{\"error\":\"Invalid path or new name\"}");
-                                    return;
-                                }
-                                string parentDir = Path.GetDirectoryName(target) ?? "";
-                                string dest = Path.Combine(parentDir, newName);
-                                if (Directory.Exists(target)) Directory.Move(target, dest);
-                                else File.Move(target, dest);
-                                SendJson(net, 200, "{\"ok\":true,\"path\":" + JsonStr(dest) + "}");
-                                return;
+                                if (!authorized) SendJson(net, 401, "{\"error\":\"Pairing code required\"}", keepAlive);
+                                else SendJson(net, 200, BuildRootsJson(), keepAlive);
+                            }
+                            else if (route == "/api/list")
+                            {
+                                if (!authorized) SendJson(net, 401, "{\"error\":\"Pairing code required\"}", keepAlive);
+                                else { string p; qs.TryGetValue("path", out p); HandleList(net, p ?? "", keepAlive); }
+                            }
+                            else if (route == "/api/file")
+                            {
+                                if (!authorized) SendJson(net, 401, "{\"error\":\"Pairing code required\"}", keepAlive);
+                                else { string p; qs.TryGetValue("path", out p); streamClean = SendFile(net, p ?? "", headers, false, keepAlive); }
+                            }
+                            else if (route == "/api/speedtest")
+                            {
+                                if (!authorized) SendJson(net, 401, "{\"error\":\"Pairing code required\"}", keepAlive);
+                                else { string mbStr; qs.TryGetValue("mb", out mbStr); streamClean = SendSpeedTest(net, mbStr, keepAlive); }
+                            }
+                            else
+                            {
+                                SendJson(net, 404, "{\"error\":\"Unknown route\"}", keepAlive);
                             }
                         }
-                        SendJson(net, 404, "{\"error\":\"Unknown route\"}");
-                        return;
-                    }
-
-                    if (method == "DELETE")
-                    {
-                        if (route != "/api/delete") { SendJson(net, 404, "{\"error\":\"Unknown route\"}"); return; }
-                        if (!authorized) { SendJson(net, 401, "{\"error\":\"Pairing code required\"}"); return; }
-                        string target; qs.TryGetValue("path", out target);
-                        target = target ?? "";
-                        if (string.IsNullOrEmpty(target) || (!File.Exists(target) && !Directory.Exists(target)))
+                        else if (method == "PUT" || method == "POST")
                         {
-                            SendJson(net, 404, "{\"error\":\"Item not found\"}");
-                            return;
+                            if (route == "/api/pair" && method == "POST")
+                            {
+                                byte[] bodyBytes = ReadBody(net, headers);
+                                string code = ExtractJsonString(Encoding.UTF8.GetString(bodyBytes), "code").Trim();
+                                string expected;
+                                lock (CodeLock) expected = _pairCode;
+                                if (!_pairRequired || string.IsNullOrEmpty(expected) || FixedTimeEquals(code, expected))
+                                {
+                                    SendJson(net, 200, "{\"ok\":true,\"host\":" + JsonStr(Environment.MachineName) + "}", keepAlive);
+                                }
+                                else
+                                {
+                                    SendJson(net, 403, "{\"ok\":false,\"error\":\"Wrong pairing code\"}", keepAlive);
+                                }
+                            }
+                            else if (!authorized)
+                            {
+                                DrainBody(net, headers);
+                                SendJson(net, 401, "{\"error\":\"Pairing code required\"}", keepAlive);
+                            }
+                            else if (route == "/api/upload")
+                            {
+                                HandleUpload(net, qs, headers, keepAlive);
+                            }
+                            else if (method == "POST")
+                            {
+                                byte[] bodyBytes = ReadBody(net, headers);
+                                string bodyStr = Encoding.UTF8.GetString(bodyBytes);
+                                if (route == "/api/mkdir")
+                                {
+                                    string parent = ExtractJsonString(bodyStr, "path");
+                                    string name = Path.GetFileName(ExtractJsonString(bodyStr, "name").Trim());
+                                    if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent) || string.IsNullOrEmpty(name))
+                                    {
+                                        SendJson(net, 400, "{\"error\":\"Invalid folder path or name\"}", keepAlive);
+                                    }
+                                    else
+                                    {
+                                        string dest = Path.Combine(parent, name);
+                                        Directory.CreateDirectory(dest);
+                                        SendJson(net, 200, "{\"ok\":true,\"path\":" + JsonStr(dest) + "}", keepAlive);
+                                    }
+                                }
+                                else if (route == "/api/rename")
+                                {
+                                    string target = ExtractJsonString(bodyStr, "path");
+                                    string newName = Path.GetFileName(ExtractJsonString(bodyStr, "newName").Trim());
+                                    if (string.IsNullOrEmpty(target) || (!File.Exists(target) && !Directory.Exists(target)) || string.IsNullOrEmpty(newName))
+                                    {
+                                        SendJson(net, 400, "{\"error\":\"Invalid path or new name\"}", keepAlive);
+                                    }
+                                    else
+                                    {
+                                        string parentDir = Path.GetDirectoryName(target) ?? "";
+                                        string dest = Path.Combine(parentDir, newName);
+                                        if (Directory.Exists(target)) Directory.Move(target, dest);
+                                        else File.Move(target, dest);
+                                        SendJson(net, 200, "{\"ok\":true,\"path\":" + JsonStr(dest) + "}", keepAlive);
+                                    }
+                                }
+                                else
+                                {
+                                    SendJson(net, 404, "{\"error\":\"Unknown route\"}", keepAlive);
+                                }
+                            }
+                            else
+                            {
+                                SendJson(net, 404, "{\"error\":\"Unknown route\"}", keepAlive);
+                            }
                         }
-                        if (!IsSafeDeleteTarget(target))
+                        else if (method == "DELETE")
                         {
-                            SendJson(net, 403, "{\"error\":\"Refusing to delete a protected root folder\"}");
-                            return;
+                            if (route != "/api/delete") SendJson(net, 404, "{\"error\":\"Unknown route\"}", keepAlive);
+                            else if (!authorized) SendJson(net, 401, "{\"error\":\"Pairing code required\"}", keepAlive);
+                            else
+                            {
+                                string target; qs.TryGetValue("path", out target);
+                                target = target ?? "";
+                                if (string.IsNullOrEmpty(target) || (!File.Exists(target) && !Directory.Exists(target)))
+                                    SendJson(net, 404, "{\"error\":\"Item not found\"}", keepAlive);
+                                else if (!IsSafeDeleteTarget(target))
+                                    SendJson(net, 403, "{\"error\":\"Refusing to delete a protected root folder\"}", keepAlive);
+                                else
+                                {
+                                    if (Directory.Exists(target)) Directory.Delete(target, true);
+                                    else File.Delete(target);
+                                    SendJson(net, 200, "{\"ok\":true}", keepAlive);
+                                }
+                            }
                         }
-                        if (Directory.Exists(target)) Directory.Delete(target, true);
-                        else File.Delete(target);
-                        SendJson(net, 200, "{\"ok\":true}");
-                        return;
-                    }
+                        else
+                        {
+                            SendJson(net, 405, "{\"error\":\"Method not allowed\"}", keepAlive);
+                        }
 
-                    SendJson(net, 405, "{\"error\":\"Method not allowed\"}");
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    try { SendJson(client.GetStream(), 403, "{\"error\":\"Access denied\"}"); } catch { }
-                }
-                catch (Exception ex)
-                {
-                    if (!(ex is IOException || ex is SocketException))
-                    {
-                        try { SendJson(client.GetStream(), 500, "{\"error\":" + JsonStr(ex.Message) + "}"); } catch { }
+                        if (!keepAlive || !streamClean) break;
                     }
                 }
+                catch { }
             }
         }
 
@@ -376,11 +719,13 @@ namespace AnyVideoBridge
 
         private static bool IsAuthorized(bool isLoopback, Dictionary<string, string> headers, Dictionary<string, string> qs)
         {
-            if (!_pairRequired || isLoopback || string.IsNullOrEmpty(_pairCode)) return true;
+            string expected;
+            lock (CodeLock) expected = _pairCode;
+            if (!_pairRequired || isLoopback || string.IsNullOrEmpty(expected)) return true;
             string hdr;
-            if (headers.TryGetValue("X-AnyVideo-Code", out hdr) && FixedTimeEquals(hdr.Trim(), _pairCode)) return true;
+            if (headers.TryGetValue("X-AnyVideo-Code", out hdr) && FixedTimeEquals(hdr.Trim(), expected)) return true;
             string qcode;
-            if (qs.TryGetValue("code", out qcode) && FixedTimeEquals(qcode.Trim(), _pairCode)) return true;
+            if (qs.TryGetValue("code", out qcode) && FixedTimeEquals(qcode.Trim(), expected)) return true;
             return false;
         }
 
@@ -410,6 +755,22 @@ namespace AnyVideoBridge
                 prev = b;
             }
             return Encoding.ASCII.GetString(ms.ToArray());
+        }
+
+        private static void DrainBody(NetworkStream net, Dictionary<string, string> headers)
+        {
+            string cl;
+            long len = 0;
+            if (!headers.TryGetValue("Content-Length", out cl) || !long.TryParse(cl, out len) || len <= 0) return;
+            if (len > 4 * 1024 * 1024) return;
+            byte[] buf = new byte[8192];
+            long rem = len;
+            while (rem > 0)
+            {
+                int n = net.Read(buf, 0, (int)Math.Min(buf.Length, rem));
+                if (n <= 0) break;
+                rem -= n;
+            }
         }
 
         private static byte[] ReadBody(NetworkStream net, Dictionary<string, string> headers)
@@ -444,14 +805,8 @@ namespace AnyVideoBridge
             {
                 if (string.IsNullOrEmpty(pair)) continue;
                 int eq = pair.IndexOf('=');
-                if (eq < 0)
-                {
-                    qs[DecodeQueryPart(pair)] = "";
-                }
-                else
-                {
-                    qs[DecodeQueryPart(pair.Substring(0, eq))] = DecodeQueryPart(pair.Substring(eq + 1));
-                }
+                if (eq < 0) qs[DecodeQueryPart(pair)] = "";
+                else qs[DecodeQueryPart(pair.Substring(0, eq))] = DecodeQueryPart(pair.Substring(eq + 1));
             }
         }
 
@@ -460,13 +815,15 @@ namespace AnyVideoBridge
             return Uri.UnescapeDataString(s.Replace('+', ' '));
         }
 
-        private static void SendEmptyStatus(NetworkStream net, int status, string reason)
+        private static void SendEmptyStatus(NetworkStream net, int status, string reason, bool keepAlive)
         {
-            byte[] hdr = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " " + reason + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            byte[] hdr = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 " + status + " " + reason + "\r\nConnection: " + (keepAlive ? "keep-alive" : "close") + "\r\nContent-Length: 0\r\n\r\n"
+            );
             net.Write(hdr, 0, hdr.Length);
         }
 
-        private static void SendJson(NetworkStream net, int status, string json)
+        private static void SendJson(NetworkStream net, int status, string json, bool keepAlive)
         {
             byte[] data = Encoding.UTF8.GetBytes(json);
             string reason = status == 200 ? "OK" : (status == 401 ? "Unauthorized" : (status == 403 ? "Forbidden" : (status == 404 ? "Not Found" : "Error")));
@@ -474,11 +831,38 @@ namespace AnyVideoBridge
                 + "Content-Type: application/json; charset=utf-8\r\n"
                 + "Content-Length: " + data.Length + "\r\n"
                 + "Cache-Control: no-store\r\n"
-                + "Connection: close\r\n\r\n";
+                + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
             byte[] hBytes = Encoding.ASCII.GetBytes(hdr);
             net.Write(hBytes, 0, hBytes.Length);
             net.Write(data, 0, data.Length);
             net.Flush();
+        }
+
+        private static bool SendSpeedTest(NetworkStream net, string mbStr, bool keepAlive)
+        {
+            int mb = 32;
+            int parsed;
+            if (!string.IsNullOrEmpty(mbStr) && int.TryParse(mbStr, out parsed))
+                mb = Math.Max(1, Math.Min(256, parsed));
+            long total = (long)mb * 1024L * 1024L;
+            string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + total
+                + "\r\nCache-Control: no-store\r\nConnection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
+            byte[] hBytes = Encoding.ASCII.GetBytes(hdr);
+            net.Write(hBytes, 0, hBytes.Length);
+            byte[] buf = new byte[StreamChunk];
+            long rem = total;
+            try
+            {
+                while (rem > 0)
+                {
+                    int n = (int)Math.Min(buf.Length, rem);
+                    net.Write(buf, 0, n);
+                    rem -= n;
+                }
+                net.Flush();
+                return true;
+            }
+            catch { return false; }
         }
 
         private static string BuildRootsJson()
@@ -526,11 +910,11 @@ namespace AnyVideoBridge
                 + ",\"drives\":" + dr + "}";
         }
 
-        private static void HandleList(NetworkStream net, string target)
+        private static void HandleList(NetworkStream net, string target, bool keepAlive)
         {
             if (string.IsNullOrEmpty(target) || !Directory.Exists(target))
             {
-                SendJson(net, 404, "{\"error\":\"Folder not found\"}");
+                SendJson(net, 404, "{\"error\":\"Folder not found\"}", keepAlive);
                 return;
             }
             var items = new List<EntryMeta>();
@@ -546,8 +930,6 @@ namespace AnyVideoBridge
                     if (!isDir) size = ((FileInfo)fsi).Length;
                     long mtime = new DateTimeOffset(fsi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
                     string ext = Path.GetExtension(name);
-                    bool isVid = !isDir && VideoExts.Contains(ext);
-                    bool isAud = !isDir && AudioExts.Contains(ext);
                     items.Add(new EntryMeta
                     {
                         Name = name,
@@ -555,8 +937,8 @@ namespace AnyVideoBridge
                         IsDir = isDir,
                         Size = size,
                         Mtime = mtime,
-                        IsVideo = isVid,
-                        IsAudio = isAud,
+                        IsVideo = !isDir && VideoExts.Contains(ext),
+                        IsAudio = !isDir && AudioExts.Contains(ext),
                         Mime = GuessMime(ext)
                     });
                 }
@@ -597,15 +979,15 @@ namespace AnyVideoBridge
                   .Append('}');
             }
             sb.Append("]}");
-            SendJson(net, 200, sb.ToString());
+            SendJson(net, 200, sb.ToString(), keepAlive);
         }
 
-        private static void SendFile(NetworkStream net, Socket sock, string path, Dictionary<string, string> headers, bool headOnly)
+        private static bool SendFile(NetworkStream net, string path, Dictionary<string, string> headers, bool headOnly, bool keepAlive)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
             {
-                SendJson(net, 404, "{\"error\":\"File not found\"}");
-                return;
+                SendJson(net, 404, "{\"error\":\"File not found\"}", keepAlive);
+                return true;
             }
             var fi = new FileInfo(path);
             long size = fi.Length;
@@ -618,37 +1000,28 @@ namespace AnyVideoBridge
             {
                 string spec = rangeHdr.Substring(6).Split(',')[0].Trim();
                 int dash = spec.IndexOf('-');
-                if (dash < 0)
-                {
-                    SendRange416(net, size); return;
-                }
+                if (dash < 0) { SendRange416(net, size, keepAlive); return true; }
                 string s0 = spec.Substring(0, dash).Trim();
                 string s1 = spec.Substring(dash + 1).Trim();
-                long parsed0, parsed1;
+                long p0, p1;
                 if (s0.Length > 0)
                 {
-                    if (!long.TryParse(s0, out parsed0)) { SendRange416(net, size); return; }
-                    start = parsed0;
+                    if (!long.TryParse(s0, out p0)) { SendRange416(net, size, keepAlive); return true; }
+                    start = p0;
                     if (s1.Length > 0)
                     {
-                        if (!long.TryParse(s1, out parsed1)) { SendRange416(net, size); return; }
-                        end = parsed1;
+                        if (!long.TryParse(s1, out p1)) { SendRange416(net, size, keepAlive); return true; }
+                        end = p1;
                     }
-                    else
-                    {
-                        end = size - 1;
-                    }
+                    else end = size - 1;
                 }
                 else
                 {
-                    if (!long.TryParse(s1, out parsed1)) { SendRange416(net, size); return; }
-                    start = Math.Max(0, size - parsed1);
+                    if (!long.TryParse(s1, out p1)) { SendRange416(net, size, keepAlive); return true; }
+                    start = Math.Max(0, size - p1);
                     end = size - 1;
                 }
-                if (start < 0 || start >= size || end < start)
-                {
-                    SendRange416(net, size); return;
-                }
+                if (start < 0 || start >= size || end < start) { SendRange416(net, size, keepAlive); return true; }
                 if (end >= size) end = size - 1;
                 status = 206;
             }
@@ -658,14 +1031,12 @@ namespace AnyVideoBridge
             string safeName = Path.GetFileName(path).Replace('"', '_');
             var hdr = new StringBuilder();
             hdr.Append("HTTP/1.1 ").Append(status).Append(status == 206 ? " Partial Content" : " OK").Append("\r\n");
-            hdr.Append("Connection: close\r\n");
+            hdr.Append("Connection: ").Append(keepAlive ? "keep-alive" : "close").Append("\r\n");
             hdr.Append("Content-Type: ").Append(mime).Append("\r\n");
             hdr.Append("Accept-Ranges: bytes\r\n");
             hdr.Append("Content-Length: ").Append(length).Append("\r\n");
             if (status == 206)
-            {
                 hdr.Append("Content-Range: bytes ").Append(start).Append('-').Append(end).Append('/').Append(size).Append("\r\n");
-            }
             hdr.Append("Content-Disposition: inline; filename=\"").Append(safeName).Append("\"\r\n\r\n");
 
             byte[] hBytes = Encoding.UTF8.GetBytes(hdr.ToString());
@@ -673,50 +1044,56 @@ namespace AnyVideoBridge
             if (headOnly || length == 0)
             {
                 net.Flush();
-                return;
+                return true;
             }
-
-            try { sock.SendBufferSize = 256 * 1024; } catch { }
 
             byte[] buf = new byte[StreamChunk];
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, StreamChunk, FileOptions.SequentialScan))
+            try
             {
-                fs.Seek(start, SeekOrigin.Begin);
-                long remaining = length;
-                while (remaining > 0)
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, StreamChunk, FileOptions.SequentialScan))
                 {
-                    int toRead = (int)Math.Min(buf.Length, remaining);
-                    int n = fs.Read(buf, 0, toRead);
-                    if (n <= 0) break;
-                    net.Write(buf, 0, n);
-                    remaining -= n;
+                    fs.Seek(start, SeekOrigin.Begin);
+                    long remaining = length;
+                    while (remaining > 0)
+                    {
+                        int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
+                        if (n <= 0) break;
+                        net.Write(buf, 0, n);
+                        remaining -= n;
+                    }
+                    net.Flush();
+                    return remaining == 0;
                 }
-                net.Flush();
             }
+            catch { return false; }
         }
 
-        private static void SendRange416(NetworkStream net, long size)
+        private static void SendRange416(NetworkStream net, long size, bool keepAlive)
         {
-            byte[] h = Encoding.ASCII.GetBytes("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + size + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            byte[] h = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + size
+                + "\r\nConnection: " + (keepAlive ? "keep-alive" : "close") + "\r\nContent-Length: 0\r\n\r\n"
+            );
             net.Write(h, 0, h.Length);
         }
 
-        private static void HandleUpload(NetworkStream net, Dictionary<string, string> qs, Dictionary<string, string> headers)
+        private static void HandleUpload(NetworkStream net, Dictionary<string, string> qs, Dictionary<string, string> headers, bool keepAlive)
         {
             string folder; qs.TryGetValue("path", out folder);
             string rawName; qs.TryGetValue("name", out rawName);
             string name = Path.GetFileName((rawName ?? "").Trim());
             if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
             {
-                SendJson(net, 404, "{\"error\":\"Target folder not found\"}");
+                DrainBody(net, headers);
+                SendJson(net, 404, "{\"error\":\"Target folder not found\"}", keepAlive);
                 return;
             }
             if (string.IsNullOrEmpty(name))
             {
-                SendJson(net, 400, "{\"error\":\"Missing file name\"}");
+                DrainBody(net, headers);
+                SendJson(net, 400, "{\"error\":\"Missing file name\"}", keepAlive);
                 return;
             }
-
             string ow; qs.TryGetValue("overwrite", out ow);
             string dest = Path.Combine(folder, name);
             if (ow != "1" && File.Exists(dest))
@@ -727,15 +1104,13 @@ namespace AnyVideoBridge
                 while (File.Exists(Path.Combine(folder, stem + " (" + idx + ")" + ext))) idx++;
                 dest = Path.Combine(folder, stem + " (" + idx + ")" + ext);
             }
-
             string clStr;
             long remaining;
             if (!headers.TryGetValue("Content-Length", out clStr) || !long.TryParse(clStr, out remaining) || remaining < 0)
             {
-                SendJson(net, 411, "{\"error\":\"Content-Length required\"}");
+                SendJson(net, 411, "{\"error\":\"Content-Length required\"}", false);
                 return;
             }
-
             string tmp = dest + ".nordtmp";
             long written = 0;
             byte[] buf = new byte[StreamChunk];
@@ -754,12 +1129,12 @@ namespace AnyVideoBridge
                 }
                 if (File.Exists(dest)) File.Delete(dest);
                 File.Move(tmp, dest);
-                SendJson(net, 200, "{\"ok\":true,\"path\":" + JsonStr(dest) + ",\"name\":" + JsonStr(Path.GetFileName(dest)) + ",\"size\":" + written + "}");
+                SendJson(net, 200, "{\"ok\":true,\"path\":" + JsonStr(dest) + ",\"name\":" + JsonStr(Path.GetFileName(dest)) + ",\"size\":" + written + "}", keepAlive);
             }
             catch (Exception ex)
             {
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                SendJson(net, 500, "{\"error\":" + JsonStr(ex.Message) + "}");
+                SendJson(net, 500, "{\"error\":" + JsonStr(ex.Message) + "}", false);
             }
         }
 
@@ -777,28 +1152,22 @@ namespace AnyVideoBridge
             switch ((ext ?? "").ToLowerInvariant())
             {
                 case ".mkv": return "video/x-matroska";
-                case ".mp4":
-                case ".m4v": return "video/mp4";
+                case ".mp4": case ".m4v": return "video/mp4";
                 case ".mov": return "video/quicktime";
                 case ".avi": return "video/x-msvideo";
                 case ".webm": return "video/webm";
-                case ".ts":
-                case ".m2ts":
-                case ".mts": return "video/mp2t";
+                case ".ts": case ".m2ts": case ".mts": return "video/mp2t";
                 case ".mka": return "audio/x-matroska";
                 case ".flac": return "audio/flac";
                 case ".mp3": return "audio/mpeg";
-                case ".m4a":
-                case ".aac": return "audio/mp4";
+                case ".m4a": case ".aac": return "audio/mp4";
                 case ".opus": return "audio/opus";
                 case ".ogg": return "audio/ogg";
                 case ".wav": return "audio/wav";
                 case ".ac3": return "audio/ac3";
-                case ".eac3":
-                case ".ec3": return "audio/eac3";
+                case ".eac3": case ".ec3": return "audio/eac3";
                 case ".srt": return "application/x-subrip";
-                case ".ass":
-                case ".ssa": return "text/x-ssa";
+                case ".ass": case ".ssa": return "text/x-ssa";
                 default: return "application/octet-stream";
             }
         }
@@ -835,19 +1204,14 @@ namespace AnyVideoBridge
                             {
                                 ushort u;
                                 if (ushort.TryParse(json.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out u))
-                                {
                                     sb.Append((char)u);
-                                }
                                 i += 4;
                             }
                             break;
                         default: sb.Append(esc); break;
                     }
                 }
-                else
-                {
-                    sb.Append(c);
-                }
+                else sb.Append(c);
             }
             return sb.ToString();
         }
@@ -869,14 +1233,8 @@ namespace AnyVideoBridge
                     case '\r': sb.Append("\\r"); break;
                     case '\t': sb.Append("\\t"); break;
                     default:
-                        if (c < ' ')
-                        {
-                            sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                        }
-                        else
-                        {
-                            sb.Append(c);
-                        }
+                        if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else sb.Append(c);
                         break;
                 }
             }
@@ -884,9 +1242,24 @@ namespace AnyVideoBridge
             return sb.ToString();
         }
 
+        private static List<string> TailscaleIps()
+        {
+            var outIps = new List<string>();
+            foreach (string ip in AllInterfaceIps())
+            {
+                string[] octs = ip.Split('.');
+                int o0, o1;
+                if (octs.Length == 4 && int.TryParse(octs[0], out o0) && int.TryParse(octs[1], out o1))
+                {
+                    if (o0 == 100 && o1 >= 64 && o1 <= 127) outIps.Add(ip);
+                }
+            }
+            return outIps;
+        }
+
         private static List<string> LocalLanIps()
         {
-            var ips = new List<string>();
+            var outIps = new List<string>();
             try
             {
                 using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
@@ -896,19 +1269,34 @@ namespace AnyVideoBridge
                     if (ep != null)
                     {
                         string ip = ep.Address.ToString();
-                        if (!ip.StartsWith("127.", StringComparison.Ordinal)) ips.Add(ip);
+                        if (!ip.StartsWith("127.", StringComparison.Ordinal)) outIps.Add(ip);
                     }
                 }
             }
             catch { }
+            foreach (string ip in AllInterfaceIps())
+            {
+                if (!outIps.Contains(ip) && !TailscaleIps().Contains(ip)) outIps.Add(ip);
+            }
+            return outIps;
+        }
+
+        private static List<string> AllInterfaceIps()
+        {
+            var ips = new List<string>();
             try
             {
-                foreach (IPAddress a in Dns.GetHostEntry(Dns.GetHostName()).AddressList)
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (a.AddressFamily == AddressFamily.InterNetwork)
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
                     {
-                        string ip = a.ToString();
-                        if (!ip.StartsWith("127.", StringComparison.Ordinal) && !ips.Contains(ip)) ips.Add(ip);
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            string ip = ua.Address.ToString();
+                            if (!ip.StartsWith("127.", StringComparison.Ordinal) && !ip.StartsWith("169.254.", StringComparison.Ordinal) && !ips.Contains(ip))
+                                ips.Add(ip);
+                        }
                     }
                 }
             }
@@ -951,15 +1339,27 @@ namespace AnyVideoBridge
                                 udp.Send(rBytes, rBytes.Length, remote);
                             }
                         }
-                        catch (SocketException)
-                        {
-                            // Receive timeout -> loop cleanly
-                        }
+                        catch (SocketException) { }
                         catch { }
                     }
                 }
             }
             catch { }
+        }
+
+        private static string FindExe(string name)
+        {
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string beside = Path.Combine(exeDir, name);
+            if (File.Exists(beside)) return beside;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string dir in pathEnv.Split(';'))
+            {
+                if (string.IsNullOrEmpty(dir)) continue;
+                string c = Path.Combine(dir.Trim(), name);
+                if (File.Exists(c)) return c;
+            }
+            return null;
         }
 
         private static string FindAdb()
@@ -971,18 +1371,8 @@ namespace AnyVideoBridge
                 @"C:\platform-tools\adb.exe",
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Android\Sdk\platform-tools\adb.exe")
             };
-            foreach (string c in candidates)
-            {
-                if (File.Exists(c)) return c;
-            }
-            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-            foreach (string dir in pathEnv.Split(';'))
-            {
-                if (string.IsNullOrEmpty(dir)) continue;
-                string c = Path.Combine(dir.Trim(), "adb.exe");
-                if (File.Exists(c)) return c;
-            }
-            return null;
+            foreach (string c in candidates) if (File.Exists(c)) return c;
+            return FindExe("adb.exe");
         }
 
         private static void TryStartAdbServer(string adb)
@@ -992,10 +1382,7 @@ namespace AnyVideoBridge
                 var psi = new ProcessStartInfo(adb, "start-server");
                 psi.CreateNoWindow = true;
                 psi.UseShellExecute = false;
-                using (var p = Process.Start(psi))
-                {
-                    if (p != null) p.WaitForExit(8000);
-                }
+                using (var p = Process.Start(psi)) if (p != null) p.WaitForExit(8000);
             }
             catch { }
         }
@@ -1045,10 +1432,7 @@ namespace AnyVideoBridge
                     foreach (string serial in ConnectedAdbSerials(adb))
                     {
                         string lst = RunAdb(adb, "-s " + serial + " reverse --list", 5000);
-                        if (lst.Contains(rule))
-                        {
-                            active.Add(serial);
-                        }
+                        if (lst.Contains(rule)) active.Add(serial);
                         else
                         {
                             RunAdb(adb, "-s " + serial + " reverse " + rule + " " + rule, 5000);
@@ -1062,14 +1446,8 @@ namespace AnyVideoBridge
                 string joined = string.Join(", ", active);
                 if (joined != lastJoined)
                 {
-                    if (active.Count > 0)
-                    {
-                        Console.WriteLine("[USB] Tunnel active (" + joined + "): phone 127.0.0.1:" + _port + " -> PC 127.0.0.1:" + _port);
-                    }
-                    else
-                    {
-                        Console.WriteLine("[USB] Waiting for phone (plug in USB with USB Debugging on)...");
-                    }
+                    if (!_trayMode && active.Count > 0)
+                        Console.WriteLine("[USB] Tunnel active (" + joined + "): 127.0.0.1:" + _port);
                     lastJoined = joined;
                 }
                 StopEvent.Wait(6000);
@@ -1079,9 +1457,7 @@ namespace AnyVideoBridge
         private static void RemoveAdbReverse(string adb)
         {
             foreach (string serial in ConnectedAdbSerials(adb))
-            {
                 RunAdb(adb, "-s " + serial + " reverse --remove tcp:" + _port, 3000);
-            }
         }
 
         private sealed class EntryMeta
