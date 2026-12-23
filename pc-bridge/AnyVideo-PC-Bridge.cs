@@ -167,31 +167,16 @@ namespace AnyVideoBridge
 
         private static void PrintBanner(string host)
         {
-            var lanIps = LocalLanIps();
-            var tsIps = TailscaleIps();
             Console.WriteLine("============================================================");
-            Console.WriteLine("  AnyVideo PC Bridge v" + Version + " (High-Speed HTTP/1.1 Keep-Alive)");
-            Console.WriteLine("  PC Name : " + Environment.MachineName);
-            Console.WriteLine("  Bind    : http://" + host + ":" + _port);
-            if (_lanMode)
+            Console.WriteLine("  AnyVideo PC Bridge v" + Version + " (" + Environment.MachineName + ")");
+            Console.WriteLine("  [Wi-Fi] Ready on Same Wi-Fi");
+            if (_lanMode && _pairRequired)
             {
-                foreach (string ip in lanIps)
-                {
-                    string lastOctet = ip.Contains(".") ? ip.Substring(ip.LastIndexOf('.') + 1) : ip;
-                    Console.WriteLine("  [Wi-Fi] #" + lastOctet + "  (" + ip + ":" + _port + ")");
-                }
-                foreach (string tip in tsIps)
-                {
-                    Console.WriteLine("  [Diff Wi-Fi / Tailscale] " + tip + ":" + _port);
-                }
-                if (_pairRequired)
-                {
-                    Console.WriteLine("  [Code]  6-Digit Pairing Code (unlimited tries): " + _pairCode);
-                }
+                Console.WriteLine("  [Code]  6-Digit Pairing Code: " + _pairCode);
             }
-            Console.WriteLine("  [USB]   Cable / USB Tethering works with NO USB Debugging over Wi-Fi/Tether.");
+            Console.WriteLine("  [USB]   USB Cable / USB Tethering ready");
             Console.WriteLine("============================================================");
-            Console.WriteLine("Running in background tray too. Press Ctrl+C to stop.\n");
+            Console.WriteLine("Keep running (or Enable Auto-Start so it runs automatically).\n");
         }
 
         private static void RunTrayLoop(string adbToClean)
@@ -279,10 +264,8 @@ namespace AnyVideoBridge
 
         private static string FormatTraySummary()
         {
-            var ips = LocalLanIps();
-            string q = ips.Count > 0 && ips[0].Contains(".") ? ("#" + ips[0].Substring(ips[0].LastIndexOf('.') + 1) + " • ") : "";
             string rem = string.IsNullOrEmpty(_tunnelUrl) ? "" : (" | Remote ready");
-            return q + "Code: " + _pairCode + rem;
+            return "Pairing Code: " + _pairCode + rem;
         }
 
         private static void ShowBalloon(string title, string text)

@@ -19,10 +19,10 @@ import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
- * Clean, zero-URL full-screen PC Connect screen:
- * 1) Shows nearby PCs on Same Wi-Fi / USB automatically
- * 2) Connects via short PC # + 6-digit Pairing Code (no URLs!)
- * 3) Dedicated 1-tap USB Cable/Tethering and Different Wi-Fi options
+ * Simple zero-URL PC Connect screen:
+ * 1) Auto-shows nearby PCs on Same Wi-Fi / USB
+ * 2) Single 6-digit Code box to connect without any IP, PC #, or URL
+ * 3) Optional USB Cable / Tethering and Different Wi-Fi (Remote Link) cards
  */
 @SuppressLint("ViewConstructor")
 class PcConnectView(
@@ -34,32 +34,20 @@ class PcConnectView(
 
     private var discovered = listOf<DiscoveredPc>()
     private val nearbyBox = LinearLayout(context).apply { orientation = VERTICAL }
-    private val scanStatus = label("Scanning Same Wi-Fi & USB…", 12.5f).apply {
+    private val scanStatus = label("Scanning Wi-Fi & USB…", 12.5f).apply {
         setTextColor(Color.rgb(255, 179, 0))
         setPadding(0, dp(2), 0, dp(6))
     }
 
-    private val pcNumInput = EditText(context).apply {
-        hint = "PC # (169)"
-        inputType = InputType.TYPE_CLASS_NUMBER
-        filters = arrayOf(InputFilter.LengthFilter(3))
-        textSize = 15.5f
-        setTextColor(Color.WHITE)
-        setHintTextColor(0x66FFFFFF)
-        gravity = Gravity.CENTER
-        setPadding(dp(10), dp(12), dp(10), dp(12))
-        background = rounded(0x1EFFFFFF, 12, 0x33FFFFFF)
-    }
-
     private val pairCodeInput = EditText(context).apply {
-        hint = "6-Digit Code"
+        hint = "Enter 6-digit code"
         inputType = InputType.TYPE_CLASS_NUMBER
         filters = arrayOf(InputFilter.LengthFilter(6))
-        textSize = 15.5f
+        textSize = 18f
         setTextColor(Color.WHITE)
         setHintTextColor(0x66FFFFFF)
         gravity = Gravity.CENTER
-        setPadding(dp(10), dp(12), dp(10), dp(12))
+        setPadding(dp(14), dp(13), dp(14), dp(13))
         background = rounded(0x1EFFFFFF, 12, 0x33FFFFFF)
     }
 
@@ -81,7 +69,7 @@ class PcConnectView(
             val titles = LinearLayout(context).apply {
                 orientation = VERTICAL
                 addView(label("Connect to PC", 22f).apply { typeface = Typeface.DEFAULT_BOLD })
-                addView(label("Pick a PC or enter your pairing code", 12f).apply { alpha = 0.65f })
+                addView(label("Tap a PC or enter its 6-digit code", 12f).apply { alpha = 0.65f })
             }
             addView(titles, LayoutParams(0, -2, 1f))
             val scanBtn = label("Scan", 13.5f).apply {
@@ -100,7 +88,7 @@ class PcConnectView(
             setPadding(0, dp(14), 0, dp(24))
         }
 
-        // Section 1: Auto-discovered nearby PCs
+        // 1. Nearby PCs (auto-discovered on Wi-Fi / USB)
         content.addView(label("NEARBY PCS", 11.5f).apply {
             typeface = Typeface.DEFAULT_BOLD
             alpha = 0.55f
@@ -109,8 +97,8 @@ class PcConnectView(
         content.addView(scanStatus)
         content.addView(nearbyBox, LayoutParams(-1, -2))
 
-        // Section 2: Quick Code Connect (Same Wi-Fi — zero URLs)
-        content.addView(label("CONNECT WITH CODE (SAME WI-FI)", 11.5f).apply {
+        // 2. Simple 1-Code Connect
+        content.addView(label("CONNECT WITH CODE", 11.5f).apply {
             typeface = Typeface.DEFAULT_BOLD
             alpha = 0.55f
             setPadding(dp(2), dp(18), 0, dp(8))
@@ -120,31 +108,26 @@ class PcConnectView(
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = rounded(0x16FFFFFF, 16, 0x26FFFFFF)
 
-            addView(label("Shown in AnyVideo PC Bridge on your laptop:", 12f).apply {
-                alpha = 0.7f
+            addView(label("Type the 6-digit code shown on your PC:", 12.5f).apply {
+                alpha = 0.75f
                 setPadding(0, 0, 0, dp(10))
             })
-            val row = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                addView(pcNumInput, LayoutParams(0, -2, 0.42f).apply { marginEnd = dp(8) })
-                addView(pairCodeInput, LayoutParams(0, -2, 0.58f))
-            }
-            addView(row, LayoutParams(-1, -2))
+            addView(pairCodeInput, LayoutParams(-1, -2))
 
-            val connectBtn = label("Connect over Wi-Fi", 15f).apply {
+            val connectBtn = label("Connect", 15f).apply {
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.BLACK)
                 gravity = Gravity.CENTER
                 setPadding(dp(16), dp(12), dp(16), dp(12))
                 background = rounded(0xFFFFB300.toInt(), 12)
-                setOnClickListener { connectByCodeInputs() }
+                setOnClickListener { connectByCodeOnly() }
             }
             addView(connectBtn, LayoutParams(-1, -2).apply { topMargin = dp(12) })
         }
         content.addView(codeCard, LayoutParams(-1, -2))
 
-        // Section 3: Other simple ways
-        content.addView(label("MORE OPTIONS", 11.5f).apply {
+        // 3. Other simple options
+        content.addView(label("OTHER OPTIONS", 11.5f).apply {
             typeface = Typeface.DEFAULT_BOLD
             alpha = 0.55f
             setPadding(dp(2), dp(18), 0, dp(8))
@@ -152,21 +135,30 @@ class PcConnectView(
 
         content.addView(optionCard(
             icon = "🔌",
-            title = "USB Cable / USB Tethering",
-            sub = "Plug in USB (works over Tethering without USB Debugging)"
+            title = "Connect via USB",
+            sub = "Plugged-in USB cable or USB Tethering"
         ) { connectUsbOrTether() }, LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         content.addView(optionCard(
             icon = "🌐",
-            title = "Different Wi-Fi / Mobile Data",
-            sub = "Stream away from home via Tailscale or Remote Share"
+            title = "Different Wi-Fi",
+            sub = "Connect using a Remote Share Link + 6-digit code"
         ) { promptRemoteConnect() }, LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         content.addView(optionCard(
             icon = "⚡",
             title = "Test Connection Speed",
-            sub = "Check real Wi-Fi / USB throughput in Mbps"
-        ) { runSpeedCheck() }, LayoutParams(-1, -2))
+            sub = "Measure live Wi-Fi / USB speed in Mbps"
+        ) { runSpeedCheck() }, LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+
+        content.addView(label(
+            "Note: AnyVideo PC Bridge must be running on your PC so your phone can read its files " +
+                "(enable Auto-Start once on PC so it runs automatically in the background).",
+            11.5f
+        ).apply {
+            alpha = 0.55f
+            setPadding(dp(4), 0, dp(4), 0)
+        })
 
         scrollView = ScrollView(context).apply {
             isVerticalScrollBarEnabled = true
@@ -181,7 +173,10 @@ class PcConnectView(
     }
 
     fun showAndScan(preFound: List<DiscoveredPc> = emptyList()) {
-        prefillKnownInputs()
+        val code = client.getPairCode()
+        if (code.isNotEmpty() && pairCodeInput.text.isNullOrEmpty()) {
+            pairCodeInput.setText(code)
+        }
         if (preFound.isNotEmpty()) {
             renderDiscovered(preFound)
         } else {
@@ -189,27 +184,12 @@ class PcConnectView(
         }
     }
 
-    private fun prefillKnownInputs() {
-        val saved = client.baseUrl
-        if (saved != PcBridgeClient.DEFAULT_URL) {
-            val hostPart = saved.removePrefix("http://").removePrefix("https://").substringBefore(':')
-            val o = hostPart.substringAfterLast('.')
-            if (o.toIntOrNull() in 1..254 && pcNumInput.text.isNullOrEmpty()) {
-                pcNumInput.setText(o)
-            }
-        }
-        val code = client.getPairCode()
-        if (code.isNotEmpty() && pairCodeInput.text.isNullOrEmpty()) {
-            pairCodeInput.setText(code)
-        }
-    }
-
     private fun startScan() {
-        scanStatus.text = "Scanning Same Wi-Fi & USB…"
+        scanStatus.text = "Scanning Wi-Fi & USB…"
         scanStatus.visibility = View.VISIBLE
         thread {
-            val found = client.discoverLanLaptops(1800)
-            val usb = client.pingUrl(PcBridgeClient.DEFAULT_URL, 450)
+            val found = client.discoverLanLaptops(2200)
+            val usb = client.pingUrl(PcBridgeClient.DEFAULT_URL, 500)
             val combined = buildList {
                 if (usb.ok) add(DiscoveredPc(usb.host.ifEmpty { "PC" }, PcBridgeClient.DEFAULT_URL, "USB Cable", ""))
                 addAll(found)
@@ -224,16 +204,12 @@ class PcConnectView(
         discovered = list
         nearbyBox.removeAllViews()
         if (list.isEmpty()) {
-            scanStatus.text = "No PC found on Wi-Fi yet — enter PC # + Code below or tap Scan."
+            scanStatus.text = "No PC found yet. Start AnyVideo PC Bridge on your PC, then tap Scan."
             return
         }
         scanStatus.visibility = View.GONE
-        if (list.size == 1 && list[0].quickId.isNotEmpty() && pcNumInput.text.isNullOrBlank()) {
-            pcNumInput.setText(list[0].quickId)
-        }
         for (pc in list) {
             val icon = if (pc.url == PcBridgeClient.DEFAULT_URL) "🔌" else "💻"
-            val qTag = if (pc.quickId.isNotEmpty()) "  •  PC #${pc.quickId}" else ""
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -246,7 +222,7 @@ class PcConnectView(
                 val col = LinearLayout(context).apply {
                     orientation = VERTICAL
                     addView(label(pc.host, 16f).apply { typeface = Typeface.DEFAULT_BOLD })
-                    addView(label("${pc.label}$qTag  •  Tap to open", 12f).apply { alpha = 0.75f })
+                    addView(label("${pc.label}  •  Tap to connect", 12f).apply { alpha = 0.75f })
                 }
                 addView(col, LayoutParams(0, -2, 1f))
                 setOnClickListener {
@@ -257,19 +233,23 @@ class PcConnectView(
         }
     }
 
-    private fun connectByCodeInputs() {
-        var pcNum = pcNumInput.text.toString().trim()
+    private fun connectByCodeOnly() {
         val code = pairCodeInput.text.toString().trim()
-        if (pcNum.isEmpty() && discovered.size == 1 && discovered[0].quickId.isNotEmpty()) {
-            pcNum = discovered[0].quickId
-            pcNumInput.setText(pcNum)
-        }
-        if (pcNum.isEmpty()) {
-            Toast.makeText(context, "Enter the PC # shown on your laptop (or tap a nearby PC above)", Toast.LENGTH_LONG).show()
+        if (code.isEmpty()) {
+            Toast.makeText(context, "Enter the 6-digit code shown on your PC", Toast.LENGTH_SHORT).show()
             return
         }
-        val target = client.resolveTargetUrl(pcNum)
-        connectTarget(target, code, "PC #$pcNum")
+        Toast.makeText(context, "Connecting with code…", Toast.LENGTH_SHORT).show()
+        thread {
+            val (ok, msg) = client.connectWithCodeOnly(code, discovered)
+            post {
+                if (ok) {
+                    onConnected(msg, false)
+                } else {
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     private fun connectUsbOrTether() {
@@ -281,7 +261,7 @@ class PcConnectView(
                 post { onConnected(usb.host.ifEmpty { "PC (USB)" }, false) }
                 return@thread
             }
-            val tether = client.discoverLanLaptops(1500).firstOrNull { it.label.contains("Tether", true) }
+            val tether = client.discoverLanLaptops(1800).firstOrNull { it.label.contains("Tether", true) }
             if (tether != null) {
                 val p = client.pingUrl(tether.url, 600)
                 if (p.ok) {
@@ -293,7 +273,7 @@ class PcConnectView(
             post {
                 Toast.makeText(
                     context,
-                    "No USB Bridge found. Turn on USB Tethering or run AnyVideo-PC-Bridge.exe on your PC.",
+                    "No USB Bridge found. Run AnyVideo PC Bridge on your PC (and enable USB Tethering if no debugging).",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -301,8 +281,8 @@ class PcConnectView(
     }
 
     private fun promptRemoteConnect() {
-        val hostBox = EditText(context).apply {
-            hint = "Tailscale IP (100.x.y.z) or Remote Share Name"
+        val linkBox = EditText(context).apply {
+            hint = "Remote Share Link"
             setTextColor(Color.WHITE)
             setHintTextColor(0x88FFFFFF.toInt())
         }
@@ -318,32 +298,27 @@ class PcConnectView(
         val box = LinearLayout(context).apply {
             orientation = VERTICAL
             setPadding(dp(22), dp(10), dp(22), 0)
-            addView(label("Use Tailscale (best for 4K) or Cloudflare Remote Share from the PC tray menu:", 12f).apply {
+            addView(label("Paste your Remote Share link and 6-digit code:", 12f).apply {
                 alpha = 0.75f
                 setPadding(0, 0, 0, dp(8))
             })
-            addView(hostBox)
+            addView(linkBox)
             addView(codeBox)
         }
         AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Different Wi-Fi / Remote")
+            .setTitle("Different Wi-Fi")
             .setView(box)
             .setPositiveButton("Connect") { _, _ ->
-                val raw = hostBox.text.toString().trim()
+                val raw = linkBox.text.toString().trim()
                 if (raw.isEmpty()) return@setPositiveButton
                 val resolved = client.resolveTargetUrl(raw)
-                connectTarget(resolved, codeBox.text.toString().trim(), raw)
+                connectTarget(resolved, codeBox.text.toString().trim(), "Remote PC")
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
     private fun runSpeedCheck() {
-        val pcNum = pcNumInput.text.toString().trim()
-        val target = if (pcNum.isNotEmpty()) client.resolveTargetUrl(pcNum) else client.baseUrl
-        val code = pairCodeInput.text.toString().trim()
-        client.baseUrl = target
-        if (code.isNotEmpty()) client.setPairCode(code, target)
         Toast.makeText(context, "Measuring speed…", Toast.LENGTH_SHORT).show()
         thread {
             val msg = try {

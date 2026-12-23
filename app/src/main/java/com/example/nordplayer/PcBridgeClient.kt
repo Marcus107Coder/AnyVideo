@@ -171,6 +171,40 @@ class PcBridgeClient(private val context: Context) {
         }
     }
 
+    /**
+     * Connects using ONLY the 6-digit pairing code (no PC # or IP needed):
+     * scans USB + Wi-Fi PCs and pairs against whichever PC accepts the code.
+     */
+    fun connectWithCodeOnly(code: String, knownLan: List<DiscoveredPc> = emptyList()): Pair<Boolean, String> {
+        val cleaned = code.trim()
+        if (cleaned.isEmpty()) return false to "Enter the 6-digit code"
+
+        val candidates = linkedSetOf<String>()
+        if (baseUrl.isNotBlank()) candidates += baseUrl
+        candidates += DEFAULT_URL
+        knownLan.forEach { candidates += it.url }
+        discoverLanLaptops(1800).forEach { candidates += it.url }
+
+        var reachableCount = 0
+        for (url in candidates) {
+            val p = pingUrl(url, 600)
+            if (!p.ok) continue
+            reachableCount++
+            baseUrl = url
+            if (!p.pairRequired || p.authenticated) {
+                setPairCode(cleaned, url)
+                return true to p.host.ifEmpty { "PC" }
+            }
+            val (ok, hostOrErr) = pair(cleaned)
+            if (ok) return true to hostOrErr
+        }
+        return if (reachableCount == 0) {
+            false to "No PC found on your Wi-Fi or USB. Make sure AnyVideo PC Bridge is running on your PC."
+        } else {
+            false to "Wrong pairing code — try again"
+        }
+    }
+
     fun discoverLanLaptops(timeoutMs: Int = 1400): List<DiscoveredPc> {
         val found = ConcurrentHashMap<String, DiscoveredPc>()
         val ifaces = activeLanInterfaces()
