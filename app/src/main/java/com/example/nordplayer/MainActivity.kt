@@ -355,9 +355,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata in HDR mode when MKV container lacked Colour tags
+                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever MKV container lacked Colour tags
+                // (required in BOTH HDR and SDR modes so MediaCodec knows the input is PQ/HLG before tone-mapping)
                 val hdrInfo = streamHdrInfo
-                if (hdrModeEnabled && config.format.colorInfo == null && hdrInfo != null) {
+                if (config.format.colorInfo == null && hdrInfo != null) {
                     mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     mf.setInteger(
                         MediaFormat.KEY_COLOR_TRANSFER,
