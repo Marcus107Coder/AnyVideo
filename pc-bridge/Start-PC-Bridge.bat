@@ -1,5 +1,8 @@
 @echo off
-title Nord Player PC USB Bridge
-echo Starting Nord Player PC USB Bridge...
-python "%~dp0pc_bridge.py"
+title AnyVideo PC Bridge (USB)
+if exist "%~dp0AnyVideo-PC-Bridge.exe" (
+    "%~dp0AnyVideo-PC-Bridge.exe" --usb-only
+) else (
+    python "%~dp0pc_bridge.py"
+)
 pause

@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var pcClient: PcBridgeClient
     private lateinit var pcBrowser: PcBrowserView
     private var pcConnected = false
+    private var pcAuthenticated = true
     private var pcHostName = ""
     private var pcPollRunning = false
     private val pcPollTask = object : Runnable {
@@ -133,6 +134,7 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         if (isDestroyed) return@runOnUiThread
                         pcConnected = res.ok
+                        pcAuthenticated = !res.pairRequired || res.authenticated
                         pcHostName = res.host
                         library.setPcConnected(res.ok, res.host)
                     }
@@ -2331,8 +2333,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openPcBrowser() {
-        if (pcConnected) {
+        if (pcConnected && pcAuthenticated) {
             showPcBrowserUi()
+            return
+        }
+        if (pcConnected && !pcAuthenticated) {
+            promptPairingCode(pcHostName.ifEmpty { "PC" })
             return
         }
         // Try an instant ping first so one tap works right after plugging in USB
@@ -2342,15 +2348,65 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 pcConnected = quick.ok
+                pcAuthenticated = !quick.pairRequired || quick.authenticated
                 pcHostName = quick.host
                 library.setPcConnected(quick.ok, quick.host)
-                if (quick.ok) {
-                    showPcBrowserUi()
-                } else {
-                    showPcDisconnectedDialog()
+                when {
+                    quick.ok && pcAuthenticated -> showPcBrowserUi()
+                    quick.ok -> promptPairingCode(quick.host.ifEmpty { "PC" })
+                    else -> showPcDisconnectedDialog()
                 }
             }
         }
+    }
+
+    private fun promptPairingCode(host: String) {
+        val codeInput = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            hint = "6-digit code"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), 0)
+            addView(codeInput)
+        }
+        val pairDlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Pair with $host")
+            .setMessage("Enter the 6-digit pairing code shown by AnyVideo PC Bridge on $host (no retry limit):")
+            .setView(box)
+            .setPositiveButton("Pair", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        pairDlg.setOnShowListener {
+            pairDlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val entered = codeInput.text.toString().trim()
+                if (entered.isEmpty()) {
+                    Toast.makeText(this, "Enter the 6-digit code", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                thread {
+                    val (ok, msg) = pcClient.pair(entered)
+                    runOnUiThread {
+                        if (isDestroyed) return@runOnUiThread
+                        if (ok) {
+                            pcAuthenticated = true
+                            pcConnected = true
+                            pcHostName = msg
+                            library.setPcConnected(true, msg)
+                            if (pairDlg.isShowing) pairDlg.dismiss()
+                            showPcBrowserUi()
+                        } else {
+                            Toast.makeText(this, "$msg — try again", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+        pairDlg.show()
     }
 
     private fun showPcDisconnectedDialog() {
@@ -2382,18 +2438,26 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
                     pcConnected = res.ok
+                    pcAuthenticated = !res.pairRequired || res.authenticated
                     pcHostName = res.host
                     library.setPcConnected(res.ok, res.host)
-                    if (res.ok) {
-                        if (dlg.isShowing) dlg.dismiss()
-                        showPcBrowserUi()
-                    } else {
-                        val msg = when {
-                            url.contains(":5037") -> "Port 5037 is ADB; PC Bridge uses 8765 (tap Reset USB)"
-                            fromReset -> "Reset to 127.0.0.1:8765, but PC Bridge isn't reachable yet"
-                            else -> "Couldn't reach $url"
+                    when {
+                        res.ok && pcAuthenticated -> {
+                            if (dlg.isShowing) dlg.dismiss()
+                            showPcBrowserUi()
                         }
-                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        res.ok -> {
+                            if (dlg.isShowing) dlg.dismiss()
+                            promptPairingCode(res.host.ifEmpty { "PC" })
+                        }
+                        else -> {
+                            val msg = when {
+                                url.contains(":5037") -> "Port 5037 is ADB; PC Bridge uses 8765 (tap Reset USB)"
+                                fromReset -> "Reset to 127.0.0.1:8765, but PC Bridge isn't reachable yet"
+                                else -> "Couldn't reach $url"
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
             }
@@ -2417,7 +2481,7 @@ class MainActivity : ComponentActivity() {
                     discoveredBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
                 }
             } else {
-                discoveredBox.addView(label("No Wi-Fi laptops found yet (run Start-PC-Bridge-WiFi.bat on any laptop).", 11.5f).apply {
+                discoveredBox.addView(label("No Wi-Fi laptops found yet (run AnyVideo-PC-Bridge.exe on any laptop).", 11.5f).apply {
                     alpha = 0.65f
                     setPadding(0, dp(4), 0, dp(4))
                 })
@@ -2443,8 +2507,7 @@ class MainActivity : ComponentActivity() {
         dlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("PC not connected")
             .setMessage(
-                "For USB: copy pc-bridge to any laptop and run Start-PC-Bridge.bat.\n" +
-                    "For Wi-Fi (any laptop, no ADB): run Start-PC-Bridge-WiFi.bat:"
+                "On any Windows PC, copy the pc-bridge folder and run AnyVideo-PC-Bridge.exe (no Python needed) for both USB and Wi-Fi:"
             )
             .setView(container)
             .setPositiveButton("Connect") { _, _ ->

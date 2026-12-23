@@ -18,7 +18,13 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 
-data class PcPing(val ok: Boolean, val host: String = "", val version: String = "")
+data class PcPing(
+    val ok: Boolean,
+    val host: String = "",
+    val version: String = "",
+    val pairRequired: Boolean = false,
+    val authenticated: Boolean = true
+)
 
 data class DiscoveredPc(val host: String, val url: String)
 
@@ -76,6 +82,33 @@ class PcBridgeClient(private val context: Context) {
         baseUrl = DEFAULT_URL
     }
 
+    fun getPairCode(url: String = baseUrl): String =
+        prefs.getString("code_${url.trim().trimEnd('/')}", "") ?: ""
+
+    fun setPairCode(code: String, url: String = baseUrl) {
+        prefs.edit().putString("code_${url.trim().trimEnd('/')}", code.trim()).apply()
+    }
+
+    fun clearPairCode(url: String = baseUrl) {
+        prefs.edit().remove("code_${url.trim().trimEnd('/')}").apply()
+    }
+
+    fun pair(code: String): Pair<Boolean, String> {
+        return try {
+            val cleaned = code.trim()
+            val json = postJson("/api/pair", JSONObject().put("code", cleaned))
+            val ok = json.optBoolean("ok", false)
+            if (ok) {
+                setPairCode(cleaned)
+                true to json.optString("host", "PC")
+            } else {
+                false to json.optString("error", "Wrong pairing code")
+            }
+        } catch (e: Exception) {
+            false to (e.message ?: "Pairing failed")
+        }
+    }
+
     fun discoverLanLaptops(timeoutMs: Int = 1100): List<DiscoveredPc> {
         val found = linkedMapOf<String, DiscoveredPc>()
         try {
@@ -124,15 +157,20 @@ class PcBridgeClient(private val context: Context) {
         return found.values.toList()
     }
 
-    fun fileStreamUrl(path: String): Uri =
-        Uri.parse("$baseUrl/api/file?path=${enc(path)}")
+    fun fileStreamUrl(path: String): Uri {
+        val code = getPairCode()
+        val extra = if (code.isNotEmpty()) "&code=${enc(code)}" else ""
+        return Uri.parse("$baseUrl/api/file?path=${enc(path)}$extra")
+    }
 
     fun ping(timeoutMs: Int = 900): PcPing = try {
         val json = getJson("/api/ping", timeoutMs)
         PcPing(
             ok = json.optBoolean("ok", false),
             host = json.optString("host", "PC"),
-            version = json.optString("version", "")
+            version = json.optString("version", ""),
+            pairRequired = json.optBoolean("pairRequired", false),
+            authenticated = json.optBoolean("authenticated", true)
         )
     } catch (_: Exception) {
         PcPing(false)
@@ -337,6 +375,10 @@ class PcBridgeClient(private val context: Context) {
         conn.connectTimeout = timeoutMs
         conn.readTimeout = timeoutMs.coerceAtLeast(30_000).let {
             if (pathAndQuery.startsWith("/api/ping")) timeoutMs else it
+        }
+        val code = getPairCode()
+        if (code.isNotEmpty()) {
+            conn.setRequestProperty("X-AnyVideo-Code", code)
         }
         return conn
     }

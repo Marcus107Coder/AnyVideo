@@ -9,9 +9,11 @@ Exposes PC drives & quick folders over HTTP with:
 
 import argparse
 import ctypes
+import hmac
 import json
 import mimetypes
 import os
+import secrets
 import shutil
 import socket
 import string
@@ -23,9 +25,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2"
+VERSION = "1.3"
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766
+PAIR_CODE = ""
+PAIR_REQUIRED = True
 ADB_CANDIDATES = [
     r"C:\platform-tools\adb.exe",
     os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
@@ -195,6 +199,7 @@ def udp_discovery_loop(port: int, lan_enabled: bool, stop_event: threading.Event
                     "port": port,
                     "ips": local_lan_ips(),
                     "version": VERSION,
+                    "pairRequired": PAIR_REQUIRED,
                 }).encode("utf-8")
                 try:
                     sock.sendto(payload, addr)
@@ -226,6 +231,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         return parsed.path, qs
+
+    def _is_loopback(self) -> bool:
+        ip = (self.client_address[0] or "").strip()
+        return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def _provided_code(self, qs: dict[str, str]) -> str:
+        hdr = (self.headers.get("X-AnyVideo-Code") or "").strip()
+        return hdr if hdr else (qs.get("code") or "").strip()
+
+    def _is_authorized(self, qs: dict[str, str]) -> bool:
+        if not PAIR_REQUIRED or self._is_loopback() or not PAIR_CODE:
+            return True
+        provided = self._provided_code(qs)
+        return bool(provided) and hmac.compare_digest(provided, PAIR_CODE)
+
+    def _require_auth(self, qs: dict[str, str]) -> bool:
+        if self._is_authorized(qs):
+            return True
+        send_json(self, 401, {"error": "Pairing code required"})
+        return False
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
@@ -314,6 +339,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         route, qs = self._query()
         if route == "/api/file":
+            if not self._is_authorized(qs):
+                self.send_response(401)
+                self.end_headers()
+                return
             self._send_file(qs.get("path", ""), head_only=True)
         else:
             send_json(self, 404, {"error": "Not found"})
@@ -322,19 +351,26 @@ class BridgeHandler(BaseHTTPRequestHandler):
         route, qs = self._query()
         try:
             if route == "/api/ping":
+                pair_needed = PAIR_REQUIRED and not self._is_loopback()
                 send_json(self, 200, {
                     "ok": True,
                     "host": socket.gethostname(),
                     "platform": sys.platform,
                     "version": VERSION,
+                    "pairRequired": pair_needed,
+                    "authenticated": self._is_authorized(qs),
                 })
             elif route == "/api/roots":
+                if not self._require_auth(qs):
+                    return
                 send_json(self, 200, {
                     "host": socket.gethostname(),
                     "shortcuts": list_quick_folders(),
                     "drives": list_drives(),
                 })
             elif route == "/api/list":
+                if not self._require_auth(qs):
+                    return
                 target = qs.get("path", "")
                 if not target or not os.path.isdir(target):
                     send_json(self, 404, {"error": "Folder not found"})
@@ -373,6 +409,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "entries": entries,
                 })
             elif route == "/api/file":
+                if not self._require_auth(qs):
+                    return
                 self._send_file(qs.get("path", ""), head_only=False)
             else:
                 send_json(self, 404, {"error": "Unknown route"})
@@ -433,6 +471,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         route, qs = self._query()
         if route == "/api/upload":
+            if not self._require_auth(qs):
+                return
             self._handle_upload(qs)
         else:
             send_json(self, 404, {"error": "Unknown route"})
@@ -440,6 +480,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         route, qs = self._query()
         try:
+            if route == "/api/pair":
+                body = self._read_json()
+                code = str(body.get("code", "")).strip()
+                if not PAIR_REQUIRED or not PAIR_CODE or (code and hmac.compare_digest(code, PAIR_CODE)):
+                    send_json(self, 200, {"ok": True, "host": socket.gethostname()})
+                else:
+                    send_json(self, 403, {"ok": False, "error": "Wrong pairing code"})
+                return
+            if not self._require_auth(qs):
+                return
             if route == "/api/upload":
                 self._handle_upload(qs)
                 return
@@ -471,6 +521,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         route, qs = self._query()
         if route != "/api/delete":
             send_json(self, 404, {"error": "Unknown route"})
+            return
+        if not self._require_auth(qs):
             return
         target = qs.get("path", "")
         if not target or not os.path.exists(target):
@@ -541,10 +593,16 @@ def adb_reverse_loop(adb: str, port: int, stop_event: threading.Event) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Nord Player PC File Bridge")
+    global PAIR_CODE, PAIR_REQUIRED
+    parser = argparse.ArgumentParser(description="AnyVideo PC File Bridge")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for Wi-Fi)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="TCP port")
+    parser.add_argument("--code", default="", help="Fixed 6-digit pairing code for Wi-Fi")
+    parser.add_argument("--no-pair", action="store_true", help="Disable Wi-Fi pairing code check")
     args = parser.parse_args()
+
+    PAIR_REQUIRED = not args.no_pair
+    PAIR_CODE = args.code.strip() or f"{secrets.randbelow(1_000_000):06d}"
 
     adb = find_adb()
     stop_event = threading.Event()
@@ -579,6 +637,9 @@ def main() -> None:
         if lan_mode:
             for ip in local_lan_ips():
                 print(f"[Wi-Fi] Connect from any phone: http://{ip}:{args.port}")
+            if PAIR_REQUIRED:
+                print(f"[Wi-Fi] 6-digit Pairing Code (unlimited tries): {PAIR_CODE}")
+        print("[USB] Plugging in over USB auto-authorizes without a pairing code.")
         print("Keep this window open while browsing/playing PC files. Press Ctrl+C to stop.\n")
     try:
         server.serve_forever()
