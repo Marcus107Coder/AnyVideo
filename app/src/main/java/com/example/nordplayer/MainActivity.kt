@@ -228,7 +228,13 @@ class MainActivity : ComponentActivity() {
     private enum class FitMode { FIT, CROP, ORIGINAL }
     private var fitMode = FitMode.FIT
     private var pinchScale = 1f
+    private var screenLocked = false
+    private var playbackSpeed = 1f
     private lateinit var fitBtn: TextView
+    private lateinit var statsBtn: TextView
+    private lateinit var speedBtn: TextView
+    private lateinit var unlockChip: LinearLayout
+    private val hideUnlockChip = Runnable { unlockChip.visibility = View.GONE }
     private var hdrAvailable = false
     private var hdrModeEnabled = true
     private var streamDetectedHdr: String? = null
@@ -526,7 +532,7 @@ class MainActivity : ComponentActivity() {
                 stats.boostEnabled = on
                 stats.boostGainDb = if (on) 8f else 0f
                 boost.text = "Boost"
-                boost.setTextColor(if (on) ACCENT else Color.WHITE)
+                stylePill(boost, on)
             } catch (e: RuntimeException) {
                 Toast.makeText(this, "Boost not supported", Toast.LENGTH_SHORT).show()
             }
@@ -535,22 +541,34 @@ class MainActivity : ComponentActivity() {
         hdrBtn = pill("SDR") { toggleHdrMode() }.apply {
             alpha = 0.4f
         }
+        statsBtn = pill("Stats") { toggleStats() }
+        speedBtn = pill("1×") { cycleSpeed() }.apply {
+            setOnLongClickListener {
+                setSpeed(1f)
+                true
+            }
+        }
         topBar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(12), dp(10), dp(24))
+            setPadding(dp(8), dp(10), dp(10), dp(22))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xCC000000.toInt(), 0)
+                intArrayOf(0xD8080A0F.toInt(), 0)
             )
             addView(
                 icon(R.drawable.ic_chevron_down, "Exit fullscreen") { minimize() },
                 LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(2) }
             )
             addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(fitBtn.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
-            addView(hdrBtn.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
-            addView(pill("Stats") { toggleStats() }.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
-            addView(boost.apply { setPadding(dp(10), dp(6), dp(10), dp(6)); textSize = 12.5f }, gap())
+            addView(fitBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+            addView(hdrBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+            addView(speedBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+            addView(statsBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+            addView(boost.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+            addView(
+                icon(R.drawable.ic_lock, "Lock screen controls") { setScreenLock(true) },
+                LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginStart = dp(4) }
+            )
             addView(
                 icon(R.drawable.ic_rotate, "Rotate screen (long press for auto)") { togglePlayerRotation() }.apply {
                     setOnLongClickListener {
@@ -560,13 +578,13 @@ class MainActivity : ComponentActivity() {
                         true
                     }
                 },
-                LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(4) }
+                LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginStart = dp(2) }
             )
             visibility = View.GONE
         }
         view.setControllerVisibilityListener(
             PlayerView.ControllerVisibilityListener { v ->
-                if (current != null && !mini) {
+                if (current != null && !mini && !screenLocked) {
                     topBar.animate().cancel()
                     topBar.alpha = 1f
                     topBar.visibility = v
@@ -577,8 +595,35 @@ class MainActivity : ComponentActivity() {
 
         hud = label("", 18f).apply {
             setPadding(dp(22), dp(10), dp(22), dp(10))
-            background = rounded(0xB3000000.toInt())
+            background = GradientDrawable().apply {
+                setColor(0xD010131C.toInt())
+                setStroke(dp(1), 0x33FFFFFF)
+                cornerRadius = dp(24).toFloat()
+            }
             visibility = View.GONE
+        }
+
+        unlockChip = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(9), dp(18), dp(9))
+            background = GradientDrawable().apply {
+                setColor(0xCC12151E.toInt())
+                setStroke(dp(1), 0x66FFB300)
+                cornerRadius = dp(24).toFloat()
+            }
+            addView(
+                android.widget.ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_unlock)
+                    setColorFilter(ACCENT)
+                },
+                LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
+            )
+            addView(label("Locked • Tap to unlock", 13f).apply {
+                setTextColor(ACCENT)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+            })
+            visibility = View.GONE
+            setOnClickListener { setScreenLock(false) }
         }
 
         pcClient = PcBridgeClient(this)
@@ -693,6 +738,9 @@ class MainActivity : ComponentActivity() {
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         root.addView(hud, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.TOP).apply {
             topMargin = dp(70)
+        })
+        root.addView(unlockChip, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply {
+            bottomMargin = dp(36)
         })
         root.addView(library)
         root.addView(pcBrowser)
@@ -851,6 +899,7 @@ class MainActivity : ComponentActivity() {
             statsPanel.bringToFront()
             topBar.bringToFront()
             hud.bringToFront()
+            unlockChip.bringToFront()
         }
     }
 
@@ -959,8 +1008,12 @@ class MainActivity : ComponentActivity() {
         view.visibility = View.GONE
         updatePip()
         backToLibrary.isEnabled = false
+        screenLocked = false
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
+        stylePill(statsBtn, false)
         hud.removeCallbacks(hideHud)
         hud.visibility = View.GONE
         if (glToneMapView.visibility != View.GONE) {
@@ -1165,10 +1218,10 @@ class MainActivity : ComponentActivity() {
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-                    if (mini) return false
+                    if (mini || screenLocked) return false
                     if (fast) {
                         fast = false
-                        player.setPlaybackSpeed(1f)
+                        player.setPlaybackSpeed(playbackSpeed)
                     }
                     if (fitMode == FitMode.CROP) {
                         fitMode = FitMode.FIT
@@ -1183,7 +1236,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onScale(d: ScaleGestureDetector): Boolean {
-                    if (mini) return false
+                    if (mini || screenLocked) return false
                     pinchScale = (pinchScale * d.scaleFactor).coerceIn(0.82f, 3.0f)
                     applyFitMode(false)
                     showHud("Zoom ${(pinchScale * 100).roundToInt()}%", false)
@@ -1191,7 +1244,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onScaleEnd(d: ScaleGestureDetector) {
-                    if (mini) return
+                    if (mini || screenLocked) return
                     val fill = fillRatioEstimate()
                     when {
                         pinchScale <= 0.92f -> {
@@ -1224,12 +1277,21 @@ class MainActivity : ComponentActivity() {
                 if (e.pointerCount <= 1) multiTouchActive = false
                 if (fast) {
                     fast = false
-                    player.setPlaybackSpeed(1f)
+                    player.setPlaybackSpeed(playbackSpeed)
                 }
                 return true
             }
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (screenLocked) {
+                    if (unlockChip.visibility == View.VISIBLE) {
+                        unlockChip.removeCallbacks(hideUnlockChip)
+                        unlockChip.visibility = View.GONE
+                    } else {
+                        showUnlockPrompt()
+                    }
+                    return true
+                }
                 if (view.isControllerFullyVisible) {
                     topBar.visibility = View.GONE
                     view.hideController()
@@ -1247,7 +1309,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (!player.isCurrentMediaItemSeekable) return true
+                if (screenLocked || !player.isCurrentMediaItemSeekable) return true
                 if (e.x < view.width / 2) {
                     player.seekBack()
                     showHud("\u25C0\u25C0  10 s")
@@ -1259,7 +1321,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onLongPress(e: MotionEvent) {
-                if (multiTouchActive || scaleDetector.isInProgress || !player.isPlaying) return
+                if (screenLocked || multiTouchActive || scaleDetector.isInProgress || !player.isPlaying) return
                 fast = true
                 player.setPlaybackSpeed(2f)
                 view.hideController()
@@ -1267,6 +1329,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+                if (screenLocked) return false
                 val start = e1 ?: return false
                 // Leave the screen edges to Android's own swipes
                 val middle = start.x > view.width / 3 && start.x < view.width * 2 / 3
@@ -1336,7 +1399,7 @@ class MainActivity : ComponentActivity() {
             }
         })
         view.setOnTouchListener { _, event ->
-            if (!mini) scaleDetector.onTouchEvent(event)
+            if (!mini && !screenLocked) scaleDetector.onTouchEvent(event)
             if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
                 val firstMulti = !multiTouchActive
                 multiTouchActive = true
@@ -1347,7 +1410,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (fast) {
                     fast = false
-                    player.setPlaybackSpeed(1f)
+                    player.setPlaybackSpeed(playbackSpeed)
                 }
                 if (mode == 4) cancelDragToMini()
                 if (mode != 0) {
@@ -1362,7 +1425,7 @@ class MainActivity : ComponentActivity() {
                 event.actionMasked == MotionEvent.ACTION_CANCEL
             if (ended && fast) {
                 fast = false
-                player.setPlaybackSpeed(1f)
+                player.setPlaybackSpeed(playbackSpeed)
                 hud.visibility = View.GONE
             }
             if (ended && mode == 4) {
@@ -1448,8 +1511,12 @@ class MainActivity : ComponentActivity() {
         mini = true
         miniAnimating = true
         backToLibrary.isEnabled = false
+        screenLocked = false
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
+        stylePill(statsBtn, false)
         hud.visibility = View.GONE
         audioCard.visibility = View.GONE
         topBar.visibility = View.GONE
@@ -1804,13 +1871,18 @@ class MainActivity : ComponentActivity() {
 
     private fun minimize(animate: Boolean = true) {
         if (current == null || mini) return
+        setScreenLock(false)
         mini = true
         fitMode = FitMode.FIT
         pinchScale = 1f
         applyFitMode(false)
         backToLibrary.isEnabled = false
+        screenLocked = false
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
+        stylePill(statsBtn, false)
         hud.visibility = View.GONE
         audioCard.visibility = View.GONE
         topBar.visibility = View.GONE
@@ -1941,6 +2013,7 @@ class MainActivity : ComponentActivity() {
 
     private fun prepareForPip() {
         if (current == null) return
+        setScreenLock(false)
         if (mini) wasMiniBeforePip = true
         fitMode = FitMode.FIT
         pinchScale = 1f
@@ -1953,8 +2026,12 @@ class MainActivity : ComponentActivity() {
         view.useController = false
         view.hideController()
         topBar.visibility = View.GONE
+        screenLocked = false
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
+        stylePill(statsBtn, false)
         hud.visibility = View.GONE
         audioCard.visibility = View.GONE
         if (glToneMapView.visibility != View.GONE) {
@@ -2082,12 +2159,12 @@ class MainActivity : ComponentActivity() {
             // Keep hdrModeEnabled intact so HDR turns on automatically once videoFormat or csd-0 reports HDR10/HLG
             applyWindowHdr(false)
             hdrBtn.text = "SDR"
-            hdrBtn.setTextColor(Color.WHITE)
+            stylePill(hdrBtn, false)
             hdrBtn.alpha = 0.4f
         } else {
             applyWindowHdr(hdrModeEnabled)
             hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
-            hdrBtn.setTextColor(if (hdrModeEnabled) ACCENT else Color.WHITE)
+            stylePill(hdrBtn, hdrModeEnabled)
             hdrBtn.alpha = 1f
         }
         stats.windowHdrMode = hdrAvailable && hdrModeEnabled
@@ -2181,7 +2258,7 @@ class MainActivity : ComponentActivity() {
         applyWindowHdr(hdrModeEnabled)
         stats.windowHdrMode = hdrModeEnabled
         hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
-        hdrBtn.setTextColor(if (hdrModeEnabled) ACCENT else Color.WHITE)
+        stylePill(hdrBtn, hdrModeEnabled)
         applyOutputSurfaceMode()
         Log.i(TAG, "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} glSwap=${SystemClock.elapsedRealtime() - t0}ms")
         showHud(if (hdrModeEnabled) "HDR mode ON" else "SDR tone-map ON")
@@ -2301,7 +2378,7 @@ class MainActivity : ComponentActivity() {
                 cf.scaleX = pinchScale
                 cf.scaleY = pinchScale
                 fitBtn.text = if (pinchScale > 1.03f) "${String.format(Locale.US, "%.1f", pinchScale)}×" else "Fit"
-                fitBtn.setTextColor(if (pinchScale > 1.03f) ACCENT else Color.WHITE)
+                stylePill(fitBtn, pinchScale > 1.03f)
                 if (showNotice) showHud("Fit to display")
             }
             FitMode.CROP -> {
@@ -2309,7 +2386,7 @@ class MainActivity : ComponentActivity() {
                 cf.scaleX = 1f
                 cf.scaleY = 1f
                 fitBtn.text = "Crop"
-                fitBtn.setTextColor(ACCENT)
+                stylePill(fitBtn, true)
                 if (showNotice) showHud("Crop (Fill display)")
             }
             FitMode.ORIGINAL -> {
@@ -2325,7 +2402,7 @@ class MainActivity : ComponentActivity() {
                     cf.scaleY = s
                 }
                 fitBtn.text = "1:1"
-                fitBtn.setTextColor(ACCENT)
+                stylePill(fitBtn, true)
                 if (showNotice) showHud("Original (1:1 pixels)")
             }
         }
@@ -2391,10 +2468,67 @@ class MainActivity : ComponentActivity() {
             resizeStatsPanel()
             statsPanel.visibility = View.VISIBLE
             statsPanel.bringToFront()
+            stylePill(statsBtn, true)
             updateStats.run()
         } else {
             statsPanel.visibility = View.GONE
+            stylePill(statsBtn, false)
         }
+    }
+
+    private fun showUnlockPrompt() {
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.VISIBLE
+        unlockChip.bringToFront()
+        unlockChip.postDelayed(hideUnlockChip, 2500)
+    }
+
+    private fun setScreenLock(locked: Boolean) {
+        if (screenLocked == locked) return
+        screenLocked = locked
+        unlockChip.removeCallbacks(hideUnlockChip)
+        if (locked) {
+            topBar.visibility = View.GONE
+            statsPanel.visibility = View.GONE
+            stylePill(statsBtn, false)
+            view.hideController()
+            view.useController = false
+            showUnlockPrompt()
+        } else {
+            unlockChip.visibility = View.GONE
+            if (current != null && !mini) {
+                view.useController = true
+                topBar.visibility = View.VISIBLE
+                topBar.bringToFront()
+                view.showController()
+            }
+        }
+    }
+
+    private fun cycleSpeed() {
+        val next = when {
+            playbackSpeed < 0.75f -> 1f
+            playbackSpeed < 1.15f -> 1.25f
+            playbackSpeed < 1.4f -> 1.5f
+            playbackSpeed < 1.8f -> 2f
+            else -> 0.5f
+        }
+        setSpeed(next, showNotice = true)
+    }
+
+    private fun setSpeed(speed: Float, showNotice: Boolean = true) {
+        playbackSpeed = speed
+        player.setPlaybackSpeed(speed)
+        val text = when (speed) {
+            0.5f -> "0.5×"
+            1.25f -> "1.25×"
+            1.5f -> "1.5×"
+            2f -> "2×"
+            else -> "1×"
+        }
+        speedBtn.text = text
+        stylePill(speedBtn, speed != 1f)
+        if (showNotice) showHud("Speed $text")
     }
 
     private fun showPcBrowserUi() {
@@ -2662,9 +2796,11 @@ class MainActivity : ComponentActivity() {
         hdrTimingPending = false
         hdrAvailable = false
         hdrModeEnabled = true
+        setScreenLock(false)
+        setSpeed(1f, showNotice = false)
         applyWindowHdr(false)
         hdrBtn.text = "SDR"
-        hdrBtn.setTextColor(Color.WHITE)
+        stylePill(hdrBtn, false)
         hdrBtn.alpha = 0.4f
         stats.bitstreamHdr = null
         stats.windowHdrMode = false
@@ -2796,10 +2932,19 @@ class MainActivity : ComponentActivity() {
         cornerRadius = dp(24).toFloat()
     }
 
+    private fun stylePill(tv: TextView, active: Boolean) {
+        tv.background = GradientDrawable().apply {
+            setColor(if (active) 0x33FFB300 else 0x88141720.toInt())
+            setStroke(dp(1), if (active) 0x88FFB300.toInt() else 0x38FFFFFF)
+            cornerRadius = dp(24).toFloat()
+        }
+        tv.setTextColor(if (active) ACCENT else Color.WHITE)
+    }
+
     private fun pill(value: String, action: () -> Unit) = label(value, 14f).apply {
         gravity = Gravity.CENTER
         setPadding(dp(18), dp(9), dp(18), dp(9))
-        background = rounded(0x33FFFFFF)
+        stylePill(this, false)
         setOnClickListener { action() }
     }
 
