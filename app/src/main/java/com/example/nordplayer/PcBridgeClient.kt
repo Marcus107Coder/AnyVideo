@@ -39,6 +39,7 @@ data class PcEntry(
     val size: Long,
     val mtime: Long,
     val isVideo: Boolean,
+    val isAudio: Boolean = false,
     val mime: String
 )
 
@@ -175,6 +176,7 @@ class PcBridgeClient(private val context: Context) {
                     size = o.optLong("size", 0L),
                     mtime = o.optLong("mtime", 0L),
                     isVideo = o.optBoolean("isVideo", false),
+                    isAudio = o.optBoolean("isAudio", false),
                     mime = o.optString("mime", "application/octet-stream")
                 )
             }

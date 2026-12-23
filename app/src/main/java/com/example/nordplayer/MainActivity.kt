@@ -142,7 +142,7 @@ class MainActivity : ComponentActivity() {
     }
     private val askAccess =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            library.refresh(hasAccess())
+            library.refresh(hasVideoAccess(), hasAudioAccess())
         }
     private val uploadPicker =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -188,6 +188,10 @@ class MainActivity : ComponentActivity() {
     private var miniCornerRadius = 0f
     private var miniAspect = 16f / 9f
     private var audioOnly = false
+    private var isAudioOnlyItem = false
+    private lateinit var audioCard: LinearLayout
+    private lateinit var audioCardTitle: TextView
+    private lateinit var audioCardMeta: TextView
     private var miniWidth = 0
     private var miniX = 1f
     private var miniY = 1f
@@ -543,7 +547,8 @@ class MainActivity : ComponentActivity() {
 
         pcClient = PcBridgeClient(this)
         library = LibraryView(
-            this, ::play, ::openPicker, ::openPcBrowser, { askAccess.launch(videoPermissions()) }
+            this, ::play, ::openPicker, ::openPcBrowser,
+            { askAccess.launch(missingMediaPermissions().ifEmpty { mediaPermissionsAll() }) }
         ) { inFolder -> folderBack.isEnabled = inFolder }
         ViewCompat.setOnApplyWindowInsetsListener(library) { v, insets ->
             val bars = insets.getInsetsIgnoringVisibility(
@@ -566,7 +571,7 @@ class MainActivity : ComponentActivity() {
                 lastBrowserWasPc = false
                 pcBrowser.visibility = View.GONE
                 syncBackCallbacks()
-                library.refresh(hasAccess())
+                library.refresh(hasVideoAccess(), hasAudioAccess())
             }
         ).apply { visibility = View.GONE }
         ViewCompat.setOnApplyWindowInsetsListener(pcBrowser) { v, insets ->
@@ -621,9 +626,37 @@ class MainActivity : ComponentActivity() {
             addView(statsScroll, LinearLayout.LayoutParams(-2, -2))
         }
 
+        audioCardTitle = label("", 18f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(24), dp(14), dp(24), dp(4))
+        }
+        audioCardMeta = label("Audio", 13f).apply {
+            alpha = 0.7f
+            gravity = Gravity.CENTER
+            setPadding(dp(24), 0, dp(24), 0)
+        }
+        val musicBadge = label("♫", 44f).apply {
+            gravity = Gravity.CENTER
+            setTextColor(ACCENT)
+            background = rounded(0x26FFB300)
+            setPadding(dp(28), dp(18), dp(28), dp(18))
+        }
+        audioCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            addView(musicBadge, LinearLayout.LayoutParams(-2, -2))
+            addView(audioCardTitle, LinearLayout.LayoutParams(-2, -2))
+            addView(audioCardMeta, LinearLayout.LayoutParams(-2, -2))
+        }
+
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
         root.addView(view)
+        root.addView(audioCard, FrameLayout.LayoutParams(-1, -1))
         root.addView(statsPanel, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
             leftMargin = dp(12)
             topMargin = dp(48)
@@ -720,7 +753,8 @@ class MainActivity : ComponentActivity() {
         goFullscreen()
 
         intent?.data?.let(::play)
-        if (!hasAccess()) askAccess.launch(videoPermissions())
+        val missing = missingMediaPermissions()
+        if (missing.isNotEmpty()) askAccess.launch(missing)
     }
 
     override fun onResume() {
@@ -732,7 +766,7 @@ class MainActivity : ComponentActivity() {
             view.visibility = View.VISIBLE
             enforceZOrder()
         }
-        if (current == null || mini) library.refresh(hasAccess())
+        if (current == null || mini) library.refresh(hasVideoAccess(), hasAudioAccess())
         if (mini && miniControls.visibility == View.VISIBLE) {
             miniProgress.removeCallbacks(tickMiniProgress)
             tickMiniProgress.run()
@@ -769,7 +803,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateKeepScreenOn() {
-        val keep = current != null && player.isPlaying && !audioOnly
+        val keep = current != null && player.isPlaying && !audioOnly && !isAudioOnlyItem
         if (keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -785,23 +819,86 @@ class MainActivity : ComponentActivity() {
             miniControls.bringToFront()
         } else {
             view.bringToFront()
+            if (isAudioOnlyItem) audioCard.bringToFront()
             statsPanel.bringToFront()
             topBar.bringToFront()
             hud.bringToFront()
         }
     }
 
-    private fun videoPermissions() = when {
+    private fun hasVideoAccess(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_VIDEO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) return true
+        return Build.VERSION.SDK_INT >= 34 &&
+            checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasAudioAccess(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun mediaPermissionsAll() = when {
         Build.VERSION.SDK_INT >= 34 -> arrayOf(
             Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
         )
-        Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_VIDEO)
+        Build.VERSION.SDK_INT >= 33 -> arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO
+        )
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-    private fun hasAccess() =
-        checkSelfPermission(videoPermissions()[0]) == PackageManager.PERMISSION_GRANTED
+    private fun missingMediaPermissions(): Array<String> = buildList {
+        if (!hasVideoAccess()) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(Manifest.permission.READ_MEDIA_VIDEO)
+                if (Build.VERSION.SDK_INT >= 34) {
+                    add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                }
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+        if (!hasAudioAccess()) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+            } else if (!contains(Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+    }.toTypedArray()
+
+    private fun isLikelyAudioUri(uri: Uri, remoteName: String?): Boolean {
+        val name = (remoteName ?: uri.lastPathSegment ?: "").lowercase()
+        val ext = name.substringAfterLast('.', "")
+        if (ext in setOf("mp3", "flac", "m4a", "aac", "opus", "ogg", "wav", "wma", "mka", "ac3", "eac3", "ec3", "alac")) {
+            return true
+        }
+        val type = contentResolver.getType(uri)?.lowercase() ?: ""
+        return type.startsWith("audio/")
+    }
+
+    private fun updateAudioOnlyUi() {
+        val showCard = isAudioOnlyItem && current != null && !mini && !isInPictureInPictureMode
+        audioCard.visibility = if (showCard) View.VISIBLE else View.GONE
+        fitBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
+        hdrBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
+        if (isAudioOnlyItem) {
+            audioCardTitle.text = titleText.text
+            if (quality.text == "--") quality.text = "AUDIO"
+        }
+    }
 
     private fun showLibrary() {
         current = null
@@ -815,6 +912,8 @@ class MainActivity : ComponentActivity() {
         miniAnimating = false
         wasMiniBeforePip = false
         audioOnly = false
+        isAudioOnlyItem = false
+        updateAudioOnlyUi()
         applyWindowHdr(false)
         resetBrightnessToSystem()
         view.animate().cancel()
@@ -857,7 +956,7 @@ class MainActivity : ComponentActivity() {
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         updateKeepScreenOn()
         startPcPollIfNeeded()
-        if (!lastBrowserWasPc) library.refresh(hasAccess())
+        if (!lastBrowserWasPc) library.refresh(hasVideoAccess(), hasAudioAccess())
     }
 
     private fun watchPlayer() {
@@ -876,6 +975,26 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                // Skip detection while track list is still empty during initial load
+                if (tracks.groups.isNotEmpty()) {
+                    val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
+                    val hasAudio = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.length > 0 }
+                    val detectedAudioOnly = !hasVideo && hasAudio
+                    if (detectedAudioOnly != isAudioOnlyItem) {
+                        isAudioOnlyItem = detectedAudioOnly
+                        updateAudioOnlyUi()
+                        enforceZOrder()
+                        updateKeepScreenOn()
+                        updatePip()
+                        if (manualOrientation == null && !mini && !isInPictureInPictureMode) {
+                            requestedOrientation = if (detectedAudioOnly) {
+                                ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            }
+                        }
+                    }
+                }
                 val vf = player.videoFormat
                 if (vf != null && vf.width > 0 && vf.height > 0) {
                     refreshQualityBadge(vf.width, vf.height)
@@ -982,6 +1101,14 @@ class MainActivity : ComponentActivity() {
                     audioTrackConfig.sampleRate,
                     audioTrackConfig.channelConfig
                 )
+                if (isAudioOnlyItem) {
+                    val af = player.audioFormat
+                    val codec = af?.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US) ?: "AUDIO"
+                    val khz = if (audioTrackConfig.sampleRate > 0) "${audioTrackConfig.sampleRate / 1000.0} kHz" else ""
+                    val kbps = if (af != null && af.bitrate > 0) " • ${af.bitrate / 1000} kbps" else ""
+                    audioCardMeta.text = listOf(codec, khz).filter { it.isNotEmpty() }.joinToString(" • ") + kbps
+                    quality.text = codec.take(5)
+                }
             }
         })
     }
@@ -1284,6 +1411,7 @@ class MainActivity : ComponentActivity() {
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
         hud.visibility = View.GONE
+        audioCard.visibility = View.GONE
         topBar.visibility = View.GONE
         topBar.alpha = 1f
         view.hideController()
@@ -1481,7 +1609,7 @@ class MainActivity : ComponentActivity() {
         resetBrightnessToSystem()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         startPcPollIfNeeded()
-        if (!lastBrowserWasPc) library.refresh(hasAccess())
+        if (!lastBrowserWasPc) library.refresh(hasVideoAccess(), hasAudioAccess())
     }
 
     // 1 finger drags freely anywhere on screen (no forced corner snap), 2 fingers resize, tap expands
@@ -1643,6 +1771,7 @@ class MainActivity : ComponentActivity() {
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
         hud.visibility = View.GONE
+        audioCard.visibility = View.GONE
         topBar.visibility = View.GONE
         view.hideController()
         view.useController = false
@@ -1714,6 +1843,7 @@ class MainActivity : ComponentActivity() {
         view.translationX = 0f
         view.translationY = 0f
         view.layoutParams = FrameLayout.LayoutParams(-1, -1)
+        updateAudioOnlyUi()
     }
 
     private fun expand() {
@@ -1756,7 +1886,11 @@ class MainActivity : ComponentActivity() {
                     view.useController = true
                     enforceZOrder()
                     syncBackCallbacks()
-                    requestedOrientation = manualOrientation ?: ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    requestedOrientation = manualOrientation ?: if (isAudioOnlyItem) {
+                        ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
                     updatePip()
                 }
             })
@@ -1781,6 +1915,7 @@ class MainActivity : ComponentActivity() {
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
         hud.visibility = View.GONE
+        audioCard.visibility = View.GONE
         view.requestLayout()
     }
 
@@ -1797,7 +1932,7 @@ class MainActivity : ComponentActivity() {
             if (view.getGlobalVisibleRect(rect)) builder.setSourceRectHint(rect)
         }
         if (Build.VERSION.SDK_INT >= 31) {
-            builder.setAutoEnterEnabled(current != null && player.isPlaying)
+            builder.setAutoEnterEnabled(current != null && player.isPlaying && !isAudioOnlyItem)
             builder.setSeamlessResizeEnabled(true)
         }
         setPictureInPictureParams(builder.build())
@@ -2294,7 +2429,7 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    private fun openPicker() = picker.launch(arrayOf("video/*", "application/octet-stream"))
+    private fun openPicker() = picker.launch(arrayOf("video/*", "audio/*", "application/octet-stream"))
 
     private fun play(uri: Uri) = play(uri, remoteName = null, remoteSize = -1L)
 
@@ -2338,6 +2473,9 @@ class MainActivity : ComponentActivity() {
         stats.windowHdrMode = false
         val displayTitle = remoteName ?: nameOf(uri)
         titleText.text = displayTitle
+        isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
+        audioCardMeta.text = "Audio"
+        updateAudioOnlyUi()
         val srcLabel = when {
             isRemote && uri.host == "127.0.0.1" -> "PC USB Bridge (${pcHostName.ifEmpty { "USB" }})"
             isRemote -> "PC Network (${uri.host ?: "HTTP"})"
@@ -2347,7 +2485,11 @@ class MainActivity : ComponentActivity() {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .build()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        requestedOrientation = if (isAudioOnlyItem) {
+            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
         player.stop()
         if (isRemote) {
             thread {

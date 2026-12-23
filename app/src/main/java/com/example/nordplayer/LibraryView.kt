@@ -19,21 +19,23 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
+import java.io.File
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
-private class Video(
+private class MediaItem(
     val id: Long, val uri: Uri, val name: String, val bytes: Long,
-    val millis: Long, val folderId: Long, val folder: String
+    val millis: Long, val folder: String, val isAudio: Boolean = false
 )
 
-private class Item(val title: String, val detail: String, val thumb: Video, val open: () -> Unit)
+private class Item(val title: String, val detail: String, val thumb: MediaItem, val open: () -> Unit)
 
-/** Folders that contain videos; tap a folder to see what's inside. */
+/** Folders that contain videos or music; tap a folder to see what's inside. */
 @SuppressLint("ViewConstructor")
 class LibraryView(
     context: Context,
@@ -43,8 +45,12 @@ class LibraryView(
     private val onAllow: () -> Unit,
     private val onInFolder: (Boolean) -> Unit
 ) : LinearLayout(context) {
-    private var videos = listOf<Video>()
+    private var videos = listOf<MediaItem>()
+    private var audios = listOf<MediaItem>()
     private var items = listOf<Item>()
+    private var tab = 0 // 0 = Videos, 1 = Audio
+    private var videoGrantedState = false
+    private var audioGrantedState = false
     private var openFolder: String? = null
     private var folderScroll = 0
     private val thumbs = LruCache<Long, Bitmap>(80)
@@ -63,8 +69,10 @@ class LibraryView(
         ellipsize = TextUtils.TruncateAt.END
     }
     private val status = text(13f).apply { alpha = 0.6f }
-    private val allow = button("Allow access to videos") { onAllow() }
+    private val allow = button("Allow access to media") { onAllow() }
     private val back = button("←") { closeFolder() }
+    private lateinit var tabVideos: TextView
+    private lateinit var tabAudio: TextView
 
     private val adapter = object : BaseAdapter() {
         override fun getCount() = items.size
@@ -85,10 +93,20 @@ class LibraryView(
     }
 
     private inner class Row : LinearLayout(context) {
+        private val fallback = text(22f).apply {
+            text = "♫"
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(255, 208, 96))
+        }
         private val image = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
+            clipToOutline = true
+        }
+        private val thumbBox = FrameLayout(context).apply {
             background = rounded(0x22FFFFFF, 10)
             clipToOutline = true
+            addView(fallback, FrameLayout.LayoutParams(-1, -1))
+            addView(image, FrameLayout.LayoutParams(-1, -1))
         }
         private val title = text(15f).apply {
             maxLines = 2
@@ -99,7 +117,7 @@ class LibraryView(
         init {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, dp(8))
-            addView(image, LayoutParams(dp(112), dp(63)))
+            addView(thumbBox, LayoutParams(dp(112), dp(63)))
             val column = LinearLayout(context).apply {
                 orientation = VERTICAL
                 setPadding(dp(14), 0, 0, 0)
@@ -110,21 +128,30 @@ class LibraryView(
         }
 
         fun bind(item: Item) {
-            val video = item.thumb
+            val media = item.thumb
             title.text = item.title
             detail.text = item.detail
-            image.tag = video.id
-            image.setImageBitmap(thumbs.get(video.id))
-            if (thumbs.get(video.id) != null || Build.VERSION.SDK_INT < 29) return
+            val key = if (media.isAudio) -media.id else media.id
+            fallback.visibility = if (media.isAudio) VISIBLE else GONE
+            image.tag = key
+            val cached = thumbs.get(key)
+            image.setImageBitmap(cached)
+            if (cached != null) fallback.visibility = GONE
+            if (cached != null || Build.VERSION.SDK_INT < 29) return
             loader.execute {
-                if (image.tag != video.id) return@execute // scrolled away
+                if (image.tag != key) return@execute // scrolled away
                 val bitmap = try {
-                    context.contentResolver.loadThumbnail(video.uri, Size(320, 180), null)
-                } catch (e: Exception) {
+                    context.contentResolver.loadThumbnail(media.uri, Size(320, 180), null)
+                } catch (_: Exception) {
                     return@execute
                 }
-                thumbs.put(video.id, bitmap)
-                image.post { if (image.tag == video.id) image.setImageBitmap(bitmap) }
+                thumbs.put(key, bitmap)
+                image.post {
+                    if (image.tag == key) {
+                        image.setImageBitmap(bitmap)
+                        fallback.visibility = GONE
+                    }
+                }
             }
         }
     }
@@ -144,25 +171,51 @@ class LibraryView(
             addView(pcButton, LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(8) })
             addView(button("Browse") { onBrowse() })
         }
+        tabVideos = tabButton("Videos") { switchTab(0) }
+        tabAudio = tabButton("Music & Audio") { switchTab(1) }
+        val tabsRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            addView(tabVideos, LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+            addView(tabAudio, LayoutParams(-2, -2))
+        }
+        styleTabs()
         addView(header, LayoutParams(-1, -2))
-        addView(allow, LayoutParams(-2, -2).apply { topMargin = dp(16) })
+        addView(tabsRow, LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        addView(allow, LayoutParams(-2, -2).apply { topMargin = dp(12) })
         addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
         back.visibility = GONE
     }
 
-    fun refresh(granted: Boolean) {
-        allow.visibility = if (granted) GONE else VISIBLE
-        if (videos.isEmpty()) status.text = "Scanning…"
+    private fun switchTab(next: Int) {
+        if (tab == next) return
+        tab = next
+        openFolder = null
+        onInFolder(false)
+        styleTabs()
+        show()
+    }
+
+    private fun styleTabs() {
+        fun applyStyle(tv: TextView, active: Boolean) {
+            tv.background = rounded(if (active) 0xCCFFB300.toInt() else 0x22FFFFFF, 18)
+            tv.setTextColor(if (active) Color.BLACK else Color.WHITE)
+        }
+        applyStyle(tabVideos, tab == 0)
+        applyStyle(tabAudio, tab == 1)
+    }
+
+    fun refresh(videoGranted: Boolean, audioGranted: Boolean) {
+        videoGrantedState = videoGranted
+        audioGrantedState = audioGranted
+        val activeList = if (tab == 1) audios else videos
+        if (activeList.isEmpty()) status.text = "Scanning…"
         thread {
-            val found = try {
-                scan()
-            } catch (e: Exception) {
-                emptyList()
-            }
+            val foundVideos = if (videoGranted) try { scanVideos() } catch (_: Exception) { emptyList() } else emptyList()
+            val foundAudios = if (audioGranted) try { scanAudio() } catch (_: Exception) { emptyList() } else emptyList()
             post {
-                videos = found
+                videos = foundVideos
+                audios = foundAudios
                 show()
-                if (!granted) status.text = "Permission needed to list your videos"
             }
         }
     }
@@ -194,16 +247,22 @@ class LibraryView(
     }
 
     private fun show() {
-        val inside = videos.filter { it.folder == openFolder }
+        val isAudioTab = tab == 1
+        val granted = if (isAudioTab) audioGrantedState else videoGrantedState
+        allow.visibility = if (granted) GONE else VISIBLE
+        allow.text = if (isAudioTab) "Allow access to music & audio" else "Allow access to videos"
+        val currentList = if (isAudioTab) audios else videos
+        val inside = currentList.filter { it.folder == openFolder }
         if (openFolder != null && inside.isEmpty()) {
             openFolder = null
             onInFolder(false)
         }
         if (openFolder == null) {
-            val folders = videos.groupBy { it.folder }.values
+            val folders = currentList.groupBy { it.folder }.values
                 .sortedBy { it.first().folder.lowercase() }
             items = folders.map { group ->
-                val count = if (group.size == 1) "1 video" else "${group.size} videos"
+                val unit = if (isAudioTab) "track" else "video"
+                val count = if (group.size == 1) "1 $unit" else "${group.size} ${unit}s"
                 Item(group.first().folder, "$count  •  ${size(group.sumOf { it.bytes })}", group.first()) {
                     folderScroll = list.firstVisiblePosition
                     openFolder = group.first().folder
@@ -213,7 +272,12 @@ class LibraryView(
                 }
             }
             heading.text = "AnyVideo"
-            status.text = "${folders.size} folders  •  ${videos.size} videos"
+            val noun = if (isAudioTab) "tracks" else "videos"
+            status.text = if (!granted) {
+                if (isAudioTab) "Permission needed to list music & audio" else "Permission needed to list your videos"
+            } else {
+                "${folders.size} folders  •  ${currentList.size} $noun"
+            }
             back.visibility = GONE
         } else {
             items = inside.map { v ->
@@ -222,7 +286,8 @@ class LibraryView(
                 }
             }
             heading.text = inside.first().folder
-            status.text = if (inside.size == 1) "1 video" else "${inside.size} videos"
+            val unit = if (isAudioTab) "track" else "video"
+            status.text = if (inside.size == 1) "1 $unit" else "${inside.size} ${unit}s"
             back.visibility = VISIBLE
         }
         adapter.notifyDataSetChanged()
@@ -230,25 +295,65 @@ class LibraryView(
 
     private fun size(bytes: Long) = Formatter.formatShortFileSize(context, bytes)
 
-    private fun scan(): List<Video> {
+    private fun scanVideos(): List<MediaItem> {
         val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         val columns = arrayOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.DURATION,
-            MediaStore.Video.Media.BUCKET_ID,
             MediaStore.Video.Media.BUCKET_DISPLAY_NAME
         )
-        val out = mutableListOf<Video>()
+        val out = mutableListOf<MediaItem>()
         context.contentResolver.query(
             collection, columns, null, null, "${MediaStore.Video.Media.DATE_ADDED} DESC"
         )?.use {
             while (it.moveToNext()) {
                 val id = it.getLong(0)
-                out += Video(
+                out += MediaItem(
                     id, ContentUris.withAppendedId(collection, id), it.getString(1) ?: "Video",
-                    it.getLong(2), it.getLong(3), it.getLong(4), it.getString(5) ?: "Internal storage"
+                    it.getLong(2), it.getLong(3), it.getString(4) ?: "Internal storage", isAudio = false
+                )
+            }
+        }
+        return out
+    }
+
+    private fun scanAudio(): List<MediaItem> {
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val bucketCol = if (Build.VERSION.SDK_INT >= 29) {
+            MediaStore.Audio.Media.BUCKET_DISPLAY_NAME
+        } else {
+            @Suppress("DEPRECATION")
+            MediaStore.Audio.Media.DATA
+        }
+        val columns = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.DURATION,
+            bucketCol
+        )
+        // Filter out ringtones, alarms, notifications, and short voice notes (< 15s unless tagged IS_MUSIC)
+        val selection = "${MediaStore.Audio.Media.IS_RINGTONE} = 0 AND " +
+            "${MediaStore.Audio.Media.IS_NOTIFICATION} = 0 AND " +
+            "${MediaStore.Audio.Media.IS_ALARM} = 0 AND " +
+            "(${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.DURATION} >= 15000)"
+        val out = mutableListOf<MediaItem>()
+        context.contentResolver.query(
+            collection, columns, selection, null, "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+        )?.use {
+            while (it.moveToNext()) {
+                val id = it.getLong(0)
+                val rawBucket = it.getString(4)
+                val folder = if (Build.VERSION.SDK_INT >= 29) {
+                    rawBucket?.takeIf { s -> s.isNotBlank() } ?: "Music"
+                } else {
+                    rawBucket?.let { p -> File(p).parentFile?.name } ?: "Music"
+                }
+                out += MediaItem(
+                    id, ContentUris.withAppendedId(collection, id), it.getString(1) ?: "Audio",
+                    it.getLong(2), it.getLong(3), folder, isAudio = true
                 )
             }
         }
@@ -265,6 +370,13 @@ class LibraryView(
     private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
+    }
+
+    private fun tabButton(value: String, action: () -> Unit) = text(13f).apply {
+        text = value
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(dp(16), dp(7), dp(16), dp(7))
+        setOnClickListener { action() }
     }
 
     private fun button(value: String, action: () -> Unit) = text(14f).apply {

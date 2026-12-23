@@ -268,21 +268,27 @@ class PcBrowserView(
                             "Folder  •  ${df.format(Date(e.mtime))}"
                         } else {
                             val sz = Formatter.formatShortFileSize(context, e.size)
-                            val tag = if (e.isVideo) "Video  •  " else ""
+                            val tag = when {
+                                e.isVideo -> "Video  •  "
+                                e.isAudio -> "Audio  •  "
+                                else -> ""
+                            }
                             "$tag$sz  •  ${df.format(Date(e.mtime))}"
                         }
+                        val playable = e.isVideo || e.isAudio
                         PcRowData(
                             icon = when {
                                 e.isDir -> "📁"
                                 e.isVideo -> "▶"
+                                e.isAudio -> "♫"
                                 else -> "📄"
                             },
                             title = e.name,
                             subtitle = detail,
-                            accent = e.isVideo,
+                            accent = playable,
                             onClick = {
                                 if (e.isDir) openFolder(e.path)
-                                else if (e.isVideo) onPlayRemote(client.fileStreamUrl(e.path), e.name, e.size)
+                                else if (playable) onPlayRemote(client.fileStreamUrl(e.path), e.name, e.size)
                                 else showEntryMenu(e)
                             },
                             onLongClick = { showEntryMenu(e) }
@@ -302,7 +308,7 @@ class PcBrowserView(
 
     private fun showEntryMenu(entry: PcEntry) {
         val actions = mutableListOf<String>()
-        if (entry.isVideo) actions += "Play directly (no copy)"
+        if (entry.isVideo || entry.isAudio) actions += "Play directly (no copy)"
         if (!entry.isDir) actions += "Download to phone (Downloads/AnyVideo)"
         actions += "Rename"
         actions += "Delete from PC"
