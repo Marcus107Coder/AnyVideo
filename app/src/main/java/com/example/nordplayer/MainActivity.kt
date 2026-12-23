@@ -240,7 +240,9 @@ class MainActivity : ComponentActivity() {
     private var hdrStageConfigMs = -1L
     private var hdrStageDecoderInitMs = -1L
     private var av1WarnedUri: Uri? = null
+    private var dolbyWarnedUri: Uri? = null
     private val hasHwAv1 by lazy { hasHardwareDecoder("video/av01") }
+    private val hasHwDv by lazy { hasHardwareDecoder("video/dolby-vision") }
     private lateinit var hdrBtn: TextView
 
     private inner class HdrVideoRenderer(
@@ -363,6 +365,29 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                // Treat Dolby Vision fallback on HEVC decoder as HDR10 base layer when no native DV codec exists
+                val codecSupportsDv = config.codecInfo.mimeType.equals("video/dolby-vision", ignoreCase = true)
+                if (config.format.sampleMimeType == "video/dolby-vision" && !codecSupportsDv) {
+                    mf.setString(MediaFormat.KEY_MIME, "video/hevc")
+                    if (!mf.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                        mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    }
+                    if (!mf.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        mf.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                    }
+                    if (!mf.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                        mf.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    }
+                    if (streamDetectedHdr == null) {
+                        val playUri = current
+                        runOnUiThread {
+                            if (!isDestroyed && current == playUri && streamDetectedHdr == null) {
+                                streamDetectedHdr = "HDR10"
+                                refreshHdrState()
+                            }
+                        }
+                    }
+                }
                 // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever MKV container lacked Colour tags.
                 // Keep MediaCodec outputting full HDR PQ/HLG; SDR mode switches output surface to our OpenGL BT.2390
                 // shader (HdrToneMapView) cleanly without tearing down MediaCodec or causing display glitches.
@@ -407,10 +432,19 @@ class MainActivity : ComponentActivity() {
                 allowedVideoJoiningTimeMs: Long,
                 out: ArrayList<Renderer>
             ) {
+                val dvAwareSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
+                    val direct = mediaCodecSelector.getDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+                    if (direct.isNotEmpty() || !mimeType.equals("video/dolby-vision", ignoreCase = true)) {
+                        direct
+                    } else {
+                        // Fall back to HEVC HDR10 base layer for Dolby Vision P7/P8 when device lacks native DV decoder
+                        mediaCodecSelector.getDecoderInfos("video/hevc", requiresSecure, requiresTunneling)
+                    }
+                }
                 val vr = HdrVideoRenderer(
                     context,
                     getCodecAdapterFactory(),
-                    mediaCodecSelector,
+                    dvAwareSelector,
                     allowedVideoJoiningTimeMs,
                     enableDecoderFallback,
                     eventHandler,
@@ -1005,6 +1039,7 @@ class MainActivity : ComponentActivity() {
                     refreshQualityBadge(vf.width, vf.height)
                     check4kAv1Support(vf)
                 }
+                checkDolbyTrackSupport(tracks)
                 refreshHdrState()
             }
 
@@ -1611,6 +1646,7 @@ class MainActivity : ComponentActivity() {
         pinchScale = 1f
         applyFitMode(false)
         av1WarnedUri = null
+        dolbyWarnedUri = null
         resetBrightnessToSystem()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         startPcPollIfNeeded()
@@ -2188,6 +2224,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun checkDolbyTrackSupport(tracks: androidx.media3.common.Tracks) {
+        val uri = current ?: return
+        if (dolbyWarnedUri == uri) return
+        val hasAc4Only = tracks.groups.any { g ->
+            g.type == C.TRACK_TYPE_AUDIO && g.isSelected &&
+                (0 until g.length).any { g.getTrackFormat(it).sampleMimeType.equals("audio/ac4", ignoreCase = true) }
+        }
+        if (hasAc4Only) {
+            dolbyWarnedUri = uri
+            Toast.makeText(this, "Dolby AC-4 audio isn't supported on this device", Toast.LENGTH_LONG).show()
+            return
+        }
+        for (g in tracks.groups) {
+            if (g.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until g.length) {
+                val f = g.getTrackFormat(i)
+                if (f.sampleMimeType.equals("video/dolby-vision", ignoreCase = true) && !hasHwDv) {
+                    dolbyWarnedUri = uri
+                    val codecs = f.codecs.orEmpty().lowercase(Locale.US)
+                    if (codecs.startsWith("dvhe.05") || codecs.startsWith("dvh1.05")) {
+                        Toast.makeText(
+                            this,
+                            "Dolby Vision Profile 5 requires a native DV hardware decoder",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        if (streamDetectedHdr == null) streamDetectedHdr = "HDR10"
+                        Toast.makeText(
+                            this,
+                            "Dolby Vision -> playing HDR10 base layer",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    return
+                }
+            }
+        }
+    }
+
     private fun check4kAv1Support(vf: androidx.media3.common.Format) {
         if (vf.sampleMimeType != "video/av01") return
         val longSide = maxOf(vf.width, vf.height)
@@ -2563,6 +2638,7 @@ class MainActivity : ComponentActivity() {
         pinchScale = 1f
         applyFitMode(false)
         av1WarnedUri = null
+        dolbyWarnedUri = null
         resetBrightnessToSystem()
         audioOnly = false
         showVideo(true)
