@@ -20,8 +20,6 @@
 | :---: | :---: |
 | <img src="docs/screenshots/pc_connect.png" width="230" alt="Connect to PC Screen" /> | <img src="docs/screenshots/audio_player.png" width="230" alt="Audio-Only Playback UI" /> |
 
-*(All screenshots are privacy-clean and contain zero personal folders, media files, or private network details.)*
-
 ---
 
 ## Highlights & Architecture
@@ -33,15 +31,6 @@
 - **Fast Large-File Seeking (`300 MB` Buffer + `ChunkedHttpDataSource`):** Configures a `300 MB` `DefaultLoadControl` buffer (`15s` back-buffer) plus [`MatroskaSeekFix.kt`](app/src/main/java/com/example/nordplayer/MatroskaSeekFix.kt) (`2 MiB` USB / `16 MiB` Wi-Fi Range windows + HTTP/1.1 Keep-Alive) for responsive seeking inside 50–90 GB MKV Remuxes.
 - **Modern Player & Mini-Player:** Frosted capsule controls, Screen Lock, playback speed (`0.5×`–`2×`), Fit / Crop / 1:1 / pinch-zoom, draggable/resizable in-app mini-player, System PiP, and a dedicated `Music & Audio` tab.
 - **Unified PC Bridge (`USB + Wi-Fi`):** Browse PC drives, stream directly without copying, and transfer files both ways over USB cable, USB Tethering, or Same Wi-Fi using automatic discovery or a single 6-digit pairing code (unlimited tries).
-
----
-
-## Known Limitations & Problems Encountered
-- **Dolby Vision Profile 5 (`dvhe.05`) & Dolby AC-4:** Not supported without a device hardware decoder—AnyVideo detects these tracks and displays a clear unsupported notice instead of broken video/silence.
-- **Spatial Atmos Audio:** E-AC-3 JOC / TrueHD Atmos tracks decode via FFmpeg to standard multichannel/stereo PCM speaker output without proprietary spatial virtualization.
-- **4K AV1 on Devices Without AV1 Hardware Decoding:** Devices lacking an AV1 hardware block (e.g. some Snapdragon 7/8-series phones) fall back to CPU software decode and trigger a warning toast on 4K AV1 streams.
-- **PC Bridge Must Run on the PC:** Android cannot browse or stream a laptop's internal drives unless a server/share is running on the PC (either run [`AnyVideo-PC-Bridge.exe`](pc-bridge/AnyVideo-PC-Bridge.exe) or enable Auto-Start once via [`Enable-Auto-Start.bat`](pc-bridge/Enable-Auto-Start.bat)).
-- **Different Wi-Fi / Mobile Data Streaming:** Automatic LAN discovery (`UDP 8766` + `/24` sweep) works only on the same Wi-Fi/USB-Tether subnet. Across different networks, use **Different Wi-Fi** in the app with a remote share link/tunnel pointing to the PC Bridge (`https://...`).
 
 ---
 
