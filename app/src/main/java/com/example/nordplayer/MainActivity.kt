@@ -189,6 +189,7 @@ class MainActivity : ComponentActivity() {
     private var miniAspect = 16f / 9f
     private var audioOnly = false
     private var isAudioOnlyItem = false
+    private var orientationAppliedForTracks = false
     private lateinit var audioCard: LinearLayout
     private lateinit var audioCardTitle: TextView
     private lateinit var audioCardMeta: TextView
@@ -626,30 +627,24 @@ class MainActivity : ComponentActivity() {
             addView(statsScroll, LinearLayout.LayoutParams(-2, -2))
         }
 
-        audioCardTitle = label("", 18f).apply {
+        audioCardTitle = label("", 17f).apply {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(24), dp(14), dp(24), dp(4))
+            setPadding(dp(24), dp(8), dp(24), dp(4))
         }
         audioCardMeta = label("Audio", 13f).apply {
             alpha = 0.7f
             gravity = Gravity.CENTER
             setPadding(dp(24), 0, dp(24), 0)
         }
-        val musicBadge = label("♫", 24f).apply {
-            gravity = Gravity.CENTER
-            setTextColor(ACCENT)
-            background = rounded(0x26FFB300)
-            setPadding(dp(18), dp(10), dp(18), dp(10))
-        }
         audioCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(24), dp(156), dp(24), dp(52))
+            // Sit cleanly below Media3 center Play/Pause controls in both portrait and landscape
+            setPadding(dp(24), dp(168), dp(24), dp(24))
             visibility = View.GONE
-            addView(musicBadge, LinearLayout.LayoutParams(-2, -2))
             addView(audioCardTitle, LinearLayout.LayoutParams(-2, -2))
             addView(audioCardMeta, LinearLayout.LayoutParams(-2, -2))
         }
@@ -897,7 +892,7 @@ class MainActivity : ComponentActivity() {
         fitBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         hdrBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         if (isAudioOnlyItem) {
-            audioCardTitle.text = titleText.text
+            audioCardTitle.text = "♫  ${titleText.text}"
             if (quality.text == "--") quality.text = "AUDIO"
         }
     }
@@ -982,7 +977,8 @@ class MainActivity : ComponentActivity() {
                     val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
                     val hasAudio = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.length > 0 }
                     val detectedAudioOnly = !hasVideo && hasAudio
-                    if (detectedAudioOnly != isAudioOnlyItem) {
+                    if (!orientationAppliedForTracks || detectedAudioOnly != isAudioOnlyItem) {
+                        orientationAppliedForTracks = true
                         isAudioOnlyItem = detectedAudioOnly
                         updateAudioOnlyUi()
                         enforceZOrder()
@@ -2475,6 +2471,7 @@ class MainActivity : ComponentActivity() {
         stats.windowHdrMode = false
         val displayTitle = remoteName ?: nameOf(uri)
         titleText.text = displayTitle
+        orientationAppliedForTracks = false
         isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
         audioCardMeta.text = "Audio"
         updateAudioOnlyUi()
