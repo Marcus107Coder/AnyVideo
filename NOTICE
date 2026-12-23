@@ -1,0 +1,4 @@
+AnyVideo uses the following open-source libraries:
+- AndroidX Media3 (ExoPlayer, UI, Session) — Apache License 2.0
+- Jellyfin media3-ffmpeg-decoder / FFmpeg — LGPL v2.1+ / GPL v2+
+- AndroidX Activity — Apache License 2.0

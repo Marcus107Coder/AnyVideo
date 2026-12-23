@@ -5,6 +5,11 @@ app/build/
 .cxx/
 local.properties
 *.apk
+!releases/*.apk
 *.jks
 *.keystore
+*.tmp
+*.nordtmp
+bridge_code.txt
 .DS_Store
+Thumbs.db

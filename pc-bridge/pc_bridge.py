@@ -616,12 +616,15 @@ def adb_reverse_loop(adb: str, port: int, stop_event: threading.Event) -> None:
 
 def main() -> None:
     global PAIR_CODE, PAIR_REQUIRED
-    parser = argparse.ArgumentParser(description="AnyVideo PC File Bridge")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for Wi-Fi)")
+    parser = argparse.ArgumentParser(description="AnyVideo PC File Bridge (USB + Wi-Fi)")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0 for Wi-Fi + USB)")
+    parser.add_argument("--usb-only", action="store_true", help="Bind 127.0.0.1 for USB only")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="TCP port")
     parser.add_argument("--code", default="", help="Fixed 6-digit pairing code for Wi-Fi")
     parser.add_argument("--no-pair", action="store_true", help="Disable Wi-Fi pairing code check")
     args = parser.parse_args()
+    if args.usb_only:
+        args.host = "127.0.0.1"
 
     PAIR_REQUIRED = not args.no_pair
     PAIR_CODE = args.code.strip() or f"{secrets.randbelow(1_000_000):06d}"
