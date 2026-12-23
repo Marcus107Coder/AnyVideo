@@ -740,6 +740,7 @@ class MainActivity : ComponentActivity() {
             this, pipReceiver, IntentFilter(PIP_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED
         )
         setContentView(root)
+        resetBrightnessToSystem()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         goFullscreen()
 
@@ -928,7 +929,12 @@ class MainActivity : ComponentActivity() {
         hud.visibility = View.GONE
         if (glToneMapView.visibility != View.GONE) {
             glToneMapView.visibility = View.GONE
-            (view.videoSurfaceView as? android.view.SurfaceView)?.let { player.setVideoSurfaceView(it) }
+            (view.videoSurfaceView as? android.view.SurfaceView)?.let { sv ->
+                sv.visibility = View.VISIBLE
+                player.setVideoSurfaceView(sv)
+            }
+        } else {
+            (view.videoSurfaceView as? android.view.SurfaceView)?.visibility = View.VISIBLE
         }
         player.stop()
         player.clearMediaItems()
@@ -1915,7 +1921,12 @@ class MainActivity : ComponentActivity() {
         audioCard.visibility = View.GONE
         if (glToneMapView.visibility != View.GONE) {
             glToneMapView.visibility = View.GONE
-            (view.videoSurfaceView as? android.view.SurfaceView)?.let { player.setVideoSurfaceView(it) }
+            (view.videoSurfaceView as? android.view.SurfaceView)?.let { sv ->
+                sv.visibility = View.VISIBLE
+                player.setVideoSurfaceView(sv)
+            }
+        } else {
+            (view.videoSurfaceView as? android.view.SurfaceView)?.visibility = View.VISIBLE
         }
         view.requestLayout()
     }
@@ -2049,23 +2060,41 @@ class MainActivity : ComponentActivity() {
     private fun applyOutputSurfaceMode() {
         val useGl = current != null && hdrAvailable && !hdrModeEnabled &&
             !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
+        val sv = view.videoSurfaceView as? android.view.SurfaceView
         if (useGl) {
             glToneMapView.setIsHlg(streamDetectedHdr == "HLG")
             if (glToneMapView.visibility != View.VISIBLE) {
                 glToneMapView.visibility = View.VISIBLE
             }
             glToneMapView.withDecoderSurface { surface ->
-                if (!isDestroyed && current != null && hdrAvailable && !hdrModeEnabled && !isInPictureInPictureMode) {
+                if (!isDestroyed && current != null && hdrAvailable && !hdrModeEnabled &&
+                    !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
+                ) {
                     player.setVideoSurface(surface)
-                    Log.i(TAG, "sdr gl tone-map surface active (BT.2390)")
+                    if (sv != null && sv.visibility != View.GONE) {
+                        sv.visibility = View.GONE
+                    }
+                    if (!player.isPlaying && player.playbackState == Player.STATE_READY) {
+                        player.seekTo(player.currentPosition)
+                    }
+                    Log.i(TAG, "sdr gl tone-map surface active (BT.2390) sv=GONE")
                 }
             }
         } else {
             if (glToneMapView.visibility != View.GONE) {
                 glToneMapView.visibility = View.GONE
             }
-            val sv = view.videoSurfaceView as? android.view.SurfaceView
-            if (sv != null) player.setVideoSurfaceView(sv)
+            if (sv != null) {
+                if (sv.visibility != View.VISIBLE) sv.visibility = View.VISIBLE
+                player.setVideoSurfaceView(sv)
+                if (!player.isPlaying && player.playbackState == Player.STATE_READY) {
+                    sv.post {
+                        if (!isDestroyed && current != null && (hdrModeEnabled || !hdrAvailable)) {
+                            player.seekTo(player.currentPosition)
+                        }
+                    }
+                }
+            }
         }
     }
 
