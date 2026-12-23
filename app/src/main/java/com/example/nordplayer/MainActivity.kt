@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var library: LibraryView
     private lateinit var pcClient: PcBridgeClient
     private lateinit var pcBrowser: PcBrowserView
+    private lateinit var pcConnect: PcConnectView
     private var pcConnected = false
     private var pcAuthenticated = true
     private var pcHostName = ""
@@ -153,7 +154,13 @@ class MainActivity : ComponentActivity() {
         }
     private val pcBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
-            pcBrowser.navigateBack()
+            if (pcConnect.visibility == View.VISIBLE) {
+                pcConnect.visibility = View.GONE
+                syncBackCallbacks()
+                library.refresh(hasVideoAccess(), hasAudioAccess())
+            } else {
+                pcBrowser.navigateBack()
+            }
         }
     }
     private var mini = false
@@ -648,7 +655,7 @@ class MainActivity : ComponentActivity() {
                 play(uri, remoteName = name, remoteSize = sizeBytes)
             },
             onPickUploadFile = { uploadPicker.launch(arrayOf("*/*")) },
-            onSwitchPc = { showPcDisconnectedDialog() },
+            onSwitchPc = { showPcConnectUi() },
             onAuthRequired = {
                 pcAuthenticated = false
                 pcClient.clearPairCode()
@@ -662,6 +669,34 @@ class MainActivity : ComponentActivity() {
             }
         ).apply { visibility = View.GONE }
         ViewCompat.setOnApplyWindowInsetsListener(pcBrowser) { v, insets ->
+            val bars = insets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(bars.left + dp(16), bars.top + dp(12), bars.right + dp(16), bars.bottom)
+            insets
+        }
+        pcConnect = PcConnectView(
+            this,
+            pcClient,
+            onConnected = { host, needsCode ->
+                pcConnect.visibility = View.GONE
+                pcConnected = true
+                pcAuthenticated = !needsCode
+                pcHostName = host
+                library.setPcConnected(true, host)
+                if (needsCode) {
+                    promptPairingCode(host)
+                } else {
+                    showPcBrowserUi()
+                }
+            },
+            onClose = {
+                pcConnect.visibility = View.GONE
+                syncBackCallbacks()
+                library.refresh(hasVideoAccess(), hasAudioAccess())
+            }
+        ).apply { visibility = View.GONE }
+        ViewCompat.setOnApplyWindowInsetsListener(pcConnect) { v, insets ->
             val bars = insets.getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
@@ -750,6 +785,7 @@ class MainActivity : ComponentActivity() {
         })
         root.addView(library)
         root.addView(pcBrowser)
+        root.addView(pcConnect)
         miniPlayBtn = ImageButton(this).apply {
             setImageResource(R.drawable.ic_pause)
             contentDescription = "Play or pause"
@@ -859,9 +895,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncBackCallbacks() {
+        val pcOpen = pcBrowser.visibility == View.VISIBLE || pcConnect.visibility == View.VISIBLE
         backToLibrary.isEnabled = current != null && !mini
-        pcBack.isEnabled = pcBrowser.visibility == View.VISIBLE && !(current != null && !mini)
-        miniBack.isEnabled = current != null && mini && pcBrowser.visibility != View.VISIBLE
+        pcBack.isEnabled = pcOpen && !(current != null && !mini)
+        miniBack.isEnabled = current != null && mini && !pcOpen
     }
 
     override fun onPause() {
@@ -894,9 +931,11 @@ class MainActivity : ComponentActivity() {
         if (current == null) {
             library.bringToFront()
             if (pcBrowser.visibility == View.VISIBLE) pcBrowser.bringToFront()
+            if (pcConnect.visibility == View.VISIBLE) pcConnect.bringToFront()
         } else if (mini) {
             library.bringToFront()
             if (pcBrowser.visibility == View.VISIBLE) pcBrowser.bringToFront()
+            if (pcConnect.visibility == View.VISIBLE) pcConnect.bringToFront()
             view.bringToFront()
             miniControls.bringToFront()
         } else {
@@ -1954,6 +1993,9 @@ class MainActivity : ComponentActivity() {
         pcBrowser.visibility = View.GONE
         pcBrowser.alpha = 1f
         pcBrowser.setBottomSpace(0)
+        pcConnect.visibility = View.GONE
+        pcConnect.alpha = 1f
+        pcConnect.setBottomSpace(0)
         pcBack.isEnabled = false
         miniCornerRadius = 0f
         view.invalidateOutline()
@@ -2539,6 +2581,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showPcBrowserUi() {
         lastBrowserWasPc = true
+        pcConnect.visibility = View.GONE
         pcBrowser.visibility = View.VISIBLE
         pcBrowser.alpha = 1f
         pcBrowser.setBottomSpace(if (mini) dp(160) else 0)
@@ -2560,21 +2603,17 @@ class MainActivity : ComponentActivity() {
                     quick = usb
                 }
             }
+            var discovered = emptyList<DiscoveredPc>()
             if (!quick.ok) {
-                val lan = pcClient.discoverLanLaptops(1200)
-                if (lan.size == 1) {
-                    val only = lan[0]
+                discovered = pcClient.discoverLanLaptops(1200)
+                if (discovered.size == 1) {
+                    val only = discovered[0]
                     val lanPing = pcClient.pingUrl(only.url, 800)
                     if (lanPing.ok) {
                         targetUrl = only.url
                         pcClient.baseUrl = targetUrl
                         quick = lanPing
                     }
-                } else if (lan.isNotEmpty()) {
-                    runOnUiThread {
-                        if (!isDestroyed) showPcDisconnectedDialog(lan)
-                    }
-                    return@thread
                 }
             }
             runOnUiThread {
@@ -2586,7 +2625,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     quick.ok && pcAuthenticated -> showPcBrowserUi()
                     quick.ok -> promptPairingCode(quick.host.ifEmpty { "PC" })
-                    else -> showPcDisconnectedDialog(emptyList())
+                    else -> showPcConnectUi(discovered)
                 }
             }
         }
@@ -2641,157 +2680,14 @@ class MainActivity : ComponentActivity() {
         pairDlg.show()
     }
 
-    private fun showPcDisconnectedDialog(preScanned: List<DiscoveredPc> = emptyList()) {
-        val idInput = android.widget.EditText(this).apply {
-            hint = "Quick ID (e.g. 169), IP, or Remote Link"
-            setTextColor(Color.WHITE)
-            setHintTextColor(0x88FFFFFF.toInt())
-            val saved = pcClient.baseUrl
-            if (saved != PcBridgeClient.DEFAULT_URL) {
-                setText(saved.removePrefix("http://").removePrefix("https://").removeSuffix(":8765"))
-            }
-        }
-        val codeInput = android.widget.EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
-            hint = "6-digit code (optional on USB)"
-            setTextColor(Color.WHITE)
-            setHintTextColor(0x88FFFFFF.toInt())
-            val savedCode = pcClient.getPairCode()
-            if (savedCode.isNotEmpty()) setText(savedCode)
-        }
-        val discoveredBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        val scanStatus = label("Scanning Same Wi-Fi & USB…", 12.5f).apply {
-            setTextColor(ACCENT)
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        discoveredBox.addView(scanStatus)
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(discoveredBox)
-            addView(label("Quick Connect (No URL needed):", 12f).apply {
-                alpha = 0.75f
-                setPadding(0, dp(6), 0, dp(2))
-            })
-            addView(idInput)
-            addView(codeInput)
-            addView(label("• Same Wi-Fi / USB Tethering: no USB debugging needed.\n• Different Wi-Fi: enter Tailscale IP (100.x) or Cloudflare link.", 11f).apply {
-                alpha = 0.55f
-                setPadding(0, dp(8), 0, dp(2))
-            })
-        }
-        lateinit var dlg: android.app.AlertDialog
-        fun connectWithTarget(rawTarget: String, optionalCode: String) {
-            val resolved = pcClient.resolveTargetUrl(rawTarget)
-            pcClient.baseUrl = resolved
-            val trimmedCode = optionalCode.trim()
-            if (trimmedCode.isNotEmpty()) pcClient.setPairCode(trimmedCode, resolved)
-            thread {
-                val res = pcClient.pingUrl(resolved, 1600)
-                runOnUiThread {
-                    if (isDestroyed) return@runOnUiThread
-                    pcConnected = res.ok
-                    pcAuthenticated = !res.pairRequired || res.authenticated
-                    pcHostName = res.host
-                    library.setPcConnected(res.ok, res.host)
-                    when {
-                        res.ok && pcAuthenticated -> {
-                            if (dlg.isShowing) dlg.dismiss()
-                            showPcBrowserUi()
-                        }
-                        res.ok -> {
-                            if (dlg.isShowing) dlg.dismiss()
-                            promptPairingCode(res.host.ifEmpty { "PC" })
-                        }
-                        else -> Toast.makeText(
-                            this,
-                            "Could not reach PC ($resolved). Make sure AnyVideo PC Bridge is running.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
-        }
-        fun renderCandidates(lan: List<DiscoveredPc>) {
-            discoveredBox.removeAllViews()
-            if (lan.isNotEmpty()) {
-                discoveredBox.addView(label("Nearby PCs (tap to connect):", 12f).apply {
-                    setTextColor(ACCENT)
-                    setPadding(0, dp(2), 0, dp(4))
-                })
-                for (p in lan) {
-                    val qTag = if (p.quickId.isNotEmpty()) "  •  #${p.quickId}" else ""
-                    val row = label("💻  ${p.host}  (${p.label}$qTag)", 13.5f).apply {
-                        setPadding(dp(12), dp(10), dp(12), dp(10))
-                        background = rounded(0x28FFB300)
-                        setTextColor(Color.WHITE)
-                        setOnClickListener {
-                            connectWithTarget(p.url, codeInput.text.toString())
-                        }
-                    }
-                    discoveredBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-                }
-            } else {
-                discoveredBox.addView(label("No Wi-Fi PCs detected yet. Run AnyVideo-PC-Bridge.exe on your PC.", 11.5f).apply {
-                    alpha = 0.7f
-                    setPadding(0, dp(2), 0, dp(4))
-                })
-            }
-            val recent = pcClient.savedUrls().filter { u -> lan.none { it.url == u } }
-            if (recent.isNotEmpty()) {
-                for (u in recent.take(2)) {
-                    val title = if (u == PcBridgeClient.DEFAULT_URL) "🔌  USB Cable" else "🕘  ${u.removePrefix("http://").removePrefix("https://").removeSuffix(":8765")}"
-                    val row = label(title, 12.5f).apply {
-                        setPadding(dp(10), dp(7), dp(10), dp(7))
-                        background = rounded(0x18FFFFFF)
-                        setOnClickListener { connectWithTarget(u, codeInput.text.toString()) }
-                    }
-                    discoveredBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-                }
-            }
-        }
-        dlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Connect to PC")
-            .setView(container)
-            .setPositiveButton("Connect", null)
-            .setNeutralButton("Speed Test", null)
-            .setNegativeButton("Close", null)
-            .create()
-        dlg.setOnShowListener {
-            dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                connectWithTarget(idInput.text.toString(), codeInput.text.toString())
-            }
-            dlg.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                val target = pcClient.resolveTargetUrl(idInput.text.toString())
-                pcClient.baseUrl = target
-                val c = codeInput.text.toString().trim()
-                if (c.isNotEmpty()) pcClient.setPairCode(c, target)
-                Toast.makeText(this, "Testing Wi-Fi/USB speed…", Toast.LENGTH_SHORT).show()
-                thread {
-                    val msg = try {
-                        val mbps = pcClient.measureSpeedMbps(24)
-                        "Speed: ${String.format(Locale.US, "%.1f", mbps)} Mbps (${String.format(Locale.US, "%.1f", mbps / 8.0)} MB/s)"
-                    } catch (e: Exception) {
-                        "Speed test failed: ${e.message}"
-                    }
-                    runOnUiThread {
-                        if (!isDestroyed) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-        }
-        dlg.show()
-        if (preScanned.isNotEmpty()) renderCandidates(preScanned)
-        thread {
-            val found = pcClient.discoverLanLaptops(1800)
-            runOnUiThread {
-                if (!isDestroyed && dlg.isShowing) renderCandidates(found)
-            }
-        }
+    private fun showPcConnectUi(preScanned: List<DiscoveredPc> = emptyList()) {
+        pcBrowser.visibility = View.GONE
+        pcConnect.visibility = View.VISIBLE
+        pcConnect.alpha = 1f
+        pcConnect.setBottomSpace(if (mini) dp(160) else 0)
+        enforceZOrder()
+        syncBackCallbacks()
+        pcConnect.showAndScan(preScanned)
     }
 
     // Lists the video tracks that are really inside the file
@@ -2839,6 +2735,9 @@ class MainActivity : ComponentActivity() {
         pcBrowser.visibility = View.GONE
         pcBrowser.alpha = 1f
         pcBrowser.setBottomSpace(0)
+        pcConnect.visibility = View.GONE
+        pcConnect.alpha = 1f
+        pcConnect.setBottomSpace(0)
         pcBack.isEnabled = false
         stopPcPoll()
         if (current != null) view.visibility = View.VISIBLE

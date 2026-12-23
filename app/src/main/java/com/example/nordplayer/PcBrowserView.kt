@@ -210,7 +210,7 @@ class PcBrowserView(
 
     private fun loadRoots() {
         heading.text = "PC Files"
-        status.text = "Connecting to ${client.baseUrl}…"
+        status.text = "Connecting to PC…"
         uploadBtn.alpha = 0.35f
         mkdirBtn.alpha = 0.35f
         thread {
