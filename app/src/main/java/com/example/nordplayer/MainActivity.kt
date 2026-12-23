@@ -113,6 +113,7 @@ private val ACCENT = Color.rgb(255, 179, 0)
 class MainActivity : ComponentActivity() {
     private lateinit var player: ExoPlayer
     private lateinit var view: PlayerView
+    private lateinit var glToneMapView: HdrToneMapView
     private lateinit var audio: AudioManager
     private lateinit var topBar: LinearLayout
     private lateinit var titleText: TextView
@@ -360,8 +361,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever MKV container lacked Colour tags
-                // (required in BOTH HDR and SDR modes so MediaCodec knows the input is PQ/HLG before tone-mapping)
+                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever MKV container lacked Colour tags.
+                // Keep MediaCodec outputting full HDR PQ/HLG; SDR mode switches output surface to our OpenGL BT.2390
+                // shader (HdrToneMapView) cleanly without tearing down MediaCodec or causing display glitches.
                 val hdrInfo = streamHdrInfo
                 if (config.format.colorInfo == null && hdrInfo != null) {
                     mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
@@ -373,12 +375,6 @@ class MainActivity : ComponentActivity() {
                     hdrInfo.staticInfo?.let { bytes ->
                         mf.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(bytes))
                     }
-                }
-                if (Build.VERSION.SDK_INT >= 31 && !hdrModeEnabled) {
-                    mf.setInteger(
-                        MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
-                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                    )
                 }
                 if (hdrTimingPending) {
                     hdrStageConfigMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
@@ -461,6 +457,9 @@ class MainActivity : ComponentActivity() {
         view.setBackgroundColor(Color.BLACK)
         view.player = player
         view.visibility = View.GONE
+        glToneMapView = HdrToneMapView(this).apply { visibility = View.GONE }
+        view.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame)
+            ?.addView(glToneMapView, FrameLayout.LayoutParams(-1, -1))
         view.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
                 outline.setRoundRect(0, 0, v.width, v.height, miniCornerRadius)
@@ -628,22 +627,18 @@ class MainActivity : ComponentActivity() {
         }
 
         audioCardTitle = label("", 17f).apply {
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(24), dp(8), dp(24), dp(4))
+            visibility = View.GONE
         }
-        audioCardMeta = label("Audio", 13f).apply {
-            alpha = 0.7f
+        audioCardMeta = label("♫  Audio", 14f).apply {
+            alpha = 0.85f
             gravity = Gravity.CENTER
-            setPadding(dp(24), 0, dp(24), 0)
+            setPadding(dp(24), dp(8), dp(24), 0)
         }
         audioCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            // Sit cleanly below Media3 center Play/Pause controls in both portrait and landscape
-            setPadding(dp(24), dp(168), dp(24), dp(24))
+            // Sit cleanly below Media3 center Play/Pause controls without repeating filename
+            setPadding(dp(24), dp(156), dp(24), dp(24))
             visibility = View.GONE
             addView(audioCardTitle, LinearLayout.LayoutParams(-2, -2))
             addView(audioCardMeta, LinearLayout.LayoutParams(-2, -2))
@@ -892,7 +887,7 @@ class MainActivity : ComponentActivity() {
         fitBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         hdrBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         if (isAudioOnlyItem) {
-            audioCardTitle.text = "♫  ${titleText.text}"
+            if (audioCardMeta.text.isNullOrBlank()) audioCardMeta.text = "♫  Audio"
             if (quality.text == "--") quality.text = "AUDIO"
         }
     }
@@ -931,6 +926,10 @@ class MainActivity : ComponentActivity() {
         statsPanel.visibility = View.GONE
         hud.removeCallbacks(hideHud)
         hud.visibility = View.GONE
+        if (glToneMapView.visibility != View.GONE) {
+            glToneMapView.visibility = View.GONE
+            (view.videoSurfaceView as? android.view.SurfaceView)?.let { player.setVideoSurfaceView(it) }
+        }
         player.stop()
         player.clearMediaItems()
         // Fully stop background service when user explicitly closes playback
@@ -1104,7 +1103,7 @@ class MainActivity : ComponentActivity() {
                     val codec = af?.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US) ?: "AUDIO"
                     val khz = if (audioTrackConfig.sampleRate > 0) "${audioTrackConfig.sampleRate / 1000.0} kHz" else ""
                     val kbps = if (af != null && af.bitrate > 0) " • ${af.bitrate / 1000} kbps" else ""
-                    audioCardMeta.text = listOf(codec, khz).filter { it.isNotEmpty() }.joinToString(" • ") + kbps
+                    audioCardMeta.text = "♫  " + listOf(codec, khz).filter { it.isNotEmpty() }.joinToString(" • ") + kbps
                     quality.text = codec.take(5)
                 }
             }
@@ -1914,6 +1913,10 @@ class MainActivity : ComponentActivity() {
         statsPanel.visibility = View.GONE
         hud.visibility = View.GONE
         audioCard.visibility = View.GONE
+        if (glToneMapView.visibility != View.GONE) {
+            glToneMapView.visibility = View.GONE
+            (view.videoSurfaceView as? android.view.SurfaceView)?.let { player.setVideoSurfaceView(it) }
+        }
         view.requestLayout()
     }
 
@@ -1976,6 +1979,7 @@ class MainActivity : ComponentActivity() {
                 view.useController = true
                 enforceZOrder()
                 syncBackCallbacks()
+                applyOutputSurfaceMode()
                 updatePip()
             }
         }
@@ -1991,6 +1995,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         audioOnly = false
         showVideo(true)
+        applyOutputSurfaceMode()
         if (current != null) view.visibility = View.VISIBLE
         updateKeepScreenOn()
         if (statsPanel.visibility == View.VISIBLE) {
@@ -2037,7 +2042,31 @@ class MainActivity : ComponentActivity() {
             hdrBtn.alpha = 1f
         }
         stats.windowHdrMode = hdrAvailable && hdrModeEnabled
+        applyOutputSurfaceMode()
         Log.i(TAG, "hdr state available=$hdrAvailable detected=$detectedHdr mode=${if (hdrModeEnabled) "HDR" else "SDR"}")
+    }
+
+    private fun applyOutputSurfaceMode() {
+        val useGl = current != null && hdrAvailable && !hdrModeEnabled &&
+            !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
+        if (useGl) {
+            glToneMapView.setIsHlg(streamDetectedHdr == "HLG")
+            if (glToneMapView.visibility != View.VISIBLE) {
+                glToneMapView.visibility = View.VISIBLE
+            }
+            glToneMapView.withDecoderSurface { surface ->
+                if (!isDestroyed && current != null && hdrAvailable && !hdrModeEnabled && !isInPictureInPictureMode) {
+                    player.setVideoSurface(surface)
+                    Log.i(TAG, "sdr gl tone-map surface active (BT.2390)")
+                }
+            }
+        } else {
+            if (glToneMapView.visibility != View.GONE) {
+                glToneMapView.visibility = View.GONE
+            }
+            val sv = view.videoSurfaceView as? android.view.SurfaceView
+            if (sv != null) player.setVideoSurfaceView(sv)
+        }
     }
 
     private fun applyWindowHdr(enableHdr: Boolean) {
@@ -2080,12 +2109,14 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "This video is SDR only", Toast.LENGTH_SHORT).show()
             return
         }
+        val t0 = SystemClock.elapsedRealtime()
         hdrModeEnabled = !hdrModeEnabled
         applyWindowHdr(hdrModeEnabled)
         stats.windowHdrMode = hdrModeEnabled
         hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
         hdrBtn.setTextColor(if (hdrModeEnabled) ACCENT else Color.WHITE)
-        reconfigureVideoForHdrMode()
+        applyOutputSurfaceMode()
+        Log.i(TAG, "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} glSwap=${SystemClock.elapsedRealtime() - t0}ms")
         showHud(if (hdrModeEnabled) "HDR mode ON" else "SDR tone-map ON")
     }
 
@@ -2473,8 +2504,9 @@ class MainActivity : ComponentActivity() {
         titleText.text = displayTitle
         orientationAppliedForTracks = false
         isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
-        audioCardMeta.text = "Audio"
+        audioCardMeta.text = "♫  Audio"
         updateAudioOnlyUi()
+        applyOutputSurfaceMode()
         val srcLabel = when {
             isRemote && uri.host == "127.0.0.1" -> "PC USB Bridge (${pcHostName.ifEmpty { "USB" }})"
             isRemote -> "PC Network (${uri.host ?: "HTTP"})"
