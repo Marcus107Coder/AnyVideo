@@ -10,6 +10,10 @@ local.properties
 *.keystore
 *.tmp
 *.nordtmp
+*.avtmp
+__pycache__/
+*.pyc
+pc-bridge/build-linux/
 bridge_code.txt
 .DS_Store
 Thumbs.db

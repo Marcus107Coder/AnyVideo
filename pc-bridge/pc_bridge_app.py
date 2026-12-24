@@ -46,30 +46,44 @@ from PySide6.QtWidgets import (
 
 
 QSS = """
-QMainWindow, QWidget#windowRoot {
-    background-color: #0B0A10;
-    color: #F3F2F8;
+QMainWindow, QWidget#windowRoot, QDialog, QMessageBox {
+    background-color: #000000;
+    color: #F5F2FF;
     font-family: "Segoe UI", "Inter", "Ubuntu", sans-serif;
 }
 QFrame#sidebar {
-    background-color: #11101A;
-    border-right: 1px solid #231F33;
+    background-color: #000000;
+    border-right: 1px solid #261638;
 }
 QFrame#card {
-    background-color: #161422;
-    border: 1px solid #28233A;
+    background-color: #000000;
+    border: 1px solid #2D1846;
     border-radius: 14px;
 }
 QFrame#subCard {
-    background-color: #1D1A2B;
-    border: 1px solid #2F2944;
+    background-color: #000000;
+    border: 1px solid #241338;
     border-radius: 11px;
 }
+QMenu {
+    background-color: #000000;
+    color: #F5F2FF;
+    border: 1px solid #3D2060;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 7px 14px;
+    border-radius: 6px;
+}
+QMenu::item:selected {
+    background-color: rgba(176, 38, 255, 0.28);
+    color: #E2A8FF;
+}
 QLabel#muted {
-    color: #938EA8;
+    color: #9A93B2;
 }
 QLabel#sectionTag {
-    color: #8F89A6;
+    color: #A297BA;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.8px;
@@ -83,28 +97,28 @@ QLabel#badgeOk {
     font-weight: 600;
     font-size: 12px;
 }
-QLabel#badgeAmber {
-    background-color: rgba(255, 179, 0, 0.14);
-    color: #FFB300;
-    border: 1px solid rgba(255, 179, 0, 0.42);
+QLabel#badgePurple {
+    background-color: rgba(176, 38, 255, 0.16);
+    color: #CE7EFF;
+    border: 1px solid rgba(176, 38, 255, 0.45);
     border-radius: 10px;
     padding: 3px 10px;
     font-weight: 600;
     font-size: 12px;
 }
 QLabel#badgeMuted {
-    background-color: rgba(147, 142, 168, 0.12);
-    color: #9B96B0;
-    border: 1px solid rgba(147, 142, 168, 0.28);
+    background-color: rgba(154, 147, 178, 0.10);
+    color: #9E96B8;
+    border: 1px solid rgba(154, 147, 178, 0.26);
     border-radius: 10px;
     padding: 3px 10px;
     font-weight: 600;
     font-size: 12px;
 }
 QPushButton#navBtn {
-    background-color: transparent;
-    color: #A7A1BC;
-    border: none;
+    background-color: #000000;
+    color: #A89EC0;
+    border: 1px solid transparent;
     border-radius: 10px;
     padding: 10px 14px;
     text-align: left;
@@ -112,41 +126,41 @@ QPushButton#navBtn {
     font-weight: 600;
 }
 QPushButton#navBtn:hover {
-    background-color: #1D1A2B;
+    background-color: #0E0716;
     color: #FFFFFF;
 }
 QPushButton#navBtn:checked {
-    background-color: rgba(255, 179, 0, 0.16);
-    color: #FFB300;
-    border: 1px solid rgba(255, 179, 0, 0.35);
+    background-color: rgba(176, 38, 255, 0.18);
+    color: #CE7EFF;
+    border: 1px solid rgba(176, 38, 255, 0.45);
 }
 QPushButton {
-    background-color: #252136;
-    color: #F3F2F8;
-    border: 1px solid #383152;
+    background-color: #08050D;
+    color: #F5F2FF;
+    border: 1px solid #2D1846;
     border-radius: 9px;
     padding: 7px 14px;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #302B46;
-    border-color: #4D4470;
+    background-color: #140A20;
+    border-color: #CE7EFF;
 }
 QPushButton#accent {
-    background-color: #FFB300;
-    color: #0B0A10;
-    border: none;
+    background-color: #9E2BFF;
+    color: #FFFFFF;
+    border: 1px solid #CE7EFF;
 }
 QPushButton#accent:hover {
-    background-color: #FFC438;
+    background-color: #B44CFF;
 }
 QPushButton#warn {
-    background-color: rgba(255, 179, 0, 0.15);
-    color: #FFC447;
-    border: 1px solid rgba(255, 179, 0, 0.35);
+    background-color: rgba(176, 38, 255, 0.16);
+    color: #D796FF;
+    border: 1px solid rgba(176, 38, 255, 0.42);
 }
 QPushButton#warn:hover {
-    background-color: rgba(255, 179, 0, 0.25);
+    background-color: rgba(176, 38, 255, 0.28);
 }
 QPushButton#danger {
     background-color: rgba(255, 89, 108, 0.14);
@@ -157,8 +171,8 @@ QPushButton#danger:hover {
     background-color: rgba(255, 89, 108, 0.26);
 }
 QListWidget {
-    background-color: #110F1A;
-    border: 1px solid #28233A;
+    background-color: #000000;
+    border: 1px solid #2D1846;
     border-radius: 10px;
     padding: 4px;
     color: #ECEAF4;
@@ -168,8 +182,8 @@ QListWidget::item {
     border-radius: 6px;
 }
 QListWidget::item:selected {
-    background-color: rgba(255, 179, 0, 0.20);
-    color: #FFD166;
+    background-color: rgba(176, 38, 255, 0.24);
+    color: #E5B2FF;
 }
 QCheckBox {
     spacing: 8px;
@@ -178,7 +192,7 @@ QCheckBox {
 }
 QScrollArea {
     border: none;
-    background: transparent;
+    background-color: #000000;
 }
 """
 
@@ -187,29 +201,60 @@ class _SignalBus(QObject):
     changed = Signal()
 
 
+def _find_logo_pixmap() -> QPixmap:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "ic_launcher_fg.png")
+    here = Path(__file__).resolve().parent
+    candidates.extend([
+        here / "ic_launcher_fg.png",
+        here.parent / "app" / "src" / "main" / "res" / "drawable-nodpi" / "ic_launcher_fg.png",
+        here / "pc_bridge_icon.png",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            pm = QPixmap(str(cand))
+            if not pm.isNull():
+                return pm
+    return QPixmap()
+
+
 def draw_app_icon_pixmap(size: int, active_devices: int = 0) -> QPixmap:
-    """Render the AnyVideo PC tray icon crisply at any pixel size."""
+    """Render the AnyVideo Android logo on pitch black (#000000) for taskbar, window & tray."""
     s = size / 64.0
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setBrush(QColor(18, 20, 30))
-    p.setPen(QPen(QColor(255, 179, 0), max(1.5, 4.0 * s)))
-    p.drawEllipse(QRectF(4.0 * s, 4.0 * s, 56.0 * s, 56.0 * s))
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(255, 179, 0))
-    p.drawPolygon(QPolygonF([
-        QPointF(25.0 * s, 19.0 * s),
-        QPointF(47.0 * s, 32.0 * s),
-        QPointF(25.0 * s, 45.0 * s),
-    ]))
+    radius = 15.0 * s
+    p.setBrush(QColor(0, 0, 0))
+    p.setPen(QPen(QColor(206, 126, 255, 160), max(1.0, 2.0 * s)))
+    p.drawRoundedRect(QRectF(2.0 * s, 2.0 * s, 60.0 * s, 60.0 * s), radius, radius)
 
-    badge_color = QColor(46, 229, 157) if active_devices > 0 else QColor(255, 179, 0)
-    p.setBrush(badge_color)
-    p.setPen(QPen(QColor(11, 10, 16), max(1.0, 2.0 * s)))
-    p.drawEllipse(QRectF(44.0 * s, 44.0 * s, 16.0 * s, 16.0 * s))
+    logo = _find_logo_pixmap()
+    if not logo.isNull():
+        pad = 3.0 * s
+        target = QRectF(pad, pad, size - 2 * pad, size - 2 * pad)
+        scaled = logo.scaled(int(target.width()), int(target.height()), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        dx = (size - scaled.width()) / 2.0
+        dy = (size - scaled.height()) / 2.0
+        p.drawPixmap(int(round(dx)), int(round(dy)), scaled)
+    else:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(206, 126, 255))
+        p.drawPolygon(QPolygonF([
+            QPointF(24.0 * s, 18.0 * s),
+            QPointF(48.0 * s, 32.0 * s),
+            QPointF(24.0 * s, 46.0 * s),
+        ]))
+
+    if active_devices > 0:
+        p.setBrush(QColor(46, 229, 157))
+        p.setPen(QPen(QColor(0, 0, 0), max(1.0, 2.0 * s)))
+        p.drawEllipse(QRectF(45.0 * s, 45.0 * s, 16.0 * s, 16.0 * s))
     p.end()
     return pm
 
@@ -266,6 +311,8 @@ class BridgeWindow(QMainWindow):
         self._force_quit = False
         self._tray_hint_shown = False
         self._code_visible = False
+        self._active_diff_url = ""
+        self._active_conn_code = ""
 
         self.setWindowTitle(f"{pc_bridge.APP_NAME} v{pc_bridge.VERSION}")
         self.setWindowIcon(make_app_icon(0))
@@ -289,7 +336,7 @@ class BridgeWindow(QMainWindow):
 
         brand_title = QLabel("AnyVideo")
         brand_title.setFont(QFont("Segoe UI", 17, QFont.Weight.Bold))
-        brand_title.setStyleSheet("color: #FFB300;")
+        brand_title.setStyleSheet("color: #CE7EFF;")
         brand_sub = QLabel(f"PC Bridge v{pc_bridge.VERSION}")
         brand_sub.setObjectName("muted")
         sb_lay.addWidget(brand_title)
@@ -398,15 +445,15 @@ class BridgeWindow(QMainWindow):
         hdr.addWidget(self.ov_device_badge)
         lay.addLayout(hdr)
 
-        # Manual Pairing Code Card (NO auto-copy)
+        # Manual Authorization Code Card (NO auto-copy)
         code_card, code_lay = _card()
         c_top = QHBoxLayout()
-        ct = QLabel("PAIRING CODE (READ & TYPE MANUALLY ON PHONE)")
+        ct = QLabel("1. AUTHORIZATION CODE (REQUIRED FOR USB, SAME WI-FI & DIFFERENT WI-FI)")
         ct.setObjectName("sectionTag")
         c_top.addWidget(ct, 1)
-        self.toggle_code_btn = QPushButton("Show Code")
+        self.toggle_code_btn = QPushButton("Show Codes")
         self.toggle_code_btn.clicked.connect(self._toggle_code_visibility)
-        new_btn = QPushButton("New Code")
+        new_btn = QPushButton("New Auth Code")
         new_btn.clicked.connect(self._rotate_code)
         c_top.addWidget(self.toggle_code_btn)
         c_top.addWidget(new_btn)
@@ -414,8 +461,8 @@ class BridgeWindow(QMainWindow):
 
         self.code_display = QLabel("• • • • • •")
         self.code_display.setFont(QFont("Consolas", 28, QFont.Weight.Bold))
-        self.code_display.setStyleSheet("color: #FFB300; letter-spacing: 6px;")
-        code_note = QLabel("Same Wi-Fi and Different Wi-Fi connections require typing this 6-digit code manually on Android (USB auto-connects locally). 5 wrong guesses lock out for 10 min.")
+        self.code_display.setStyleSheet("color: #CE7EFF; letter-spacing: 6px;")
+        code_note = QLabel("Type this 6-digit Authorization Code on Android for every mode (USB, Same Wi-Fi, Different Wi-Fi). 5 non-local wrong guesses lock out for 10 min.")
         code_note.setObjectName("muted")
         code_note.setWordWrap(True)
         code_lay.addWidget(self.code_display)
@@ -430,16 +477,38 @@ class BridgeWindow(QMainWindow):
 
         self.usb_row_title, self.usb_row_sub, self.usb_row_badge = self._mode_row(conn_lay, "🔌  1. USB Cable (ADB Bridge)")
         self.lan_row_title, self.lan_row_sub, self.lan_row_badge = self._mode_row(conn_lay, "📶  2. Same Wi-Fi (LAN)")
-        self.diff_row_title, self.diff_row_sub, self.diff_row_badge = self._mode_row(conn_lay, "🌐  3. Different Wi-Fi (Remote)")
+        self.diff_row_title, self.diff_row_sub, self.diff_row_badge, diff_lay = self._mode_row(
+            conn_lay, "🌐  3. Different Wi-Fi (2. Connection Code — Mobile Data / Remote)", return_layout=True
+        )
+        self.conn_code_display = QLabel("Connection Code: —")
+        self.conn_code_display.setFont(QFont("Consolas", 15, QFont.Weight.Bold))
+        self.conn_code_display.setStyleSheet("color: #2EE59D; letter-spacing: 2px;")
+        self.conn_code_display.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        diff_lay.addWidget(self.conn_code_display)
+
+        diff_actions = QHBoxLayout()
+        diff_actions.setSpacing(8)
+        self.tunnel_btn = QPushButton("Start Remote Tunnel")
+        self.tunnel_btn.setObjectName("accent")
+        self.tunnel_btn.clicked.connect(self._toggle_remote_tunnel)
+        self.refresh_conn_code_btn = QPushButton("New Conn Code")
+        self.refresh_conn_code_btn.clicked.connect(self._refresh_conn_code)
+        self.refresh_conn_code_btn.setEnabled(False)
+        diff_actions.addWidget(self.tunnel_btn)
+        diff_actions.addWidget(self.refresh_conn_code_btn)
+        diff_actions.addStretch(1)
+        diff_lay.addLayout(diff_actions)
         lay.addWidget(conn_card)
 
         lay.addStretch(1)
         return page
 
-    def _mode_row(self, parent_lay: QVBoxLayout, title: str) -> tuple[QLabel, QLabel, QLabel]:
+    def _mode_row(
+        self, parent_lay: QVBoxLayout, title: str, return_layout: bool = False
+    ) -> tuple:
         sub_card, row_lay = _card("subCard")
         row_lay.setContentsMargins(14, 10, 14, 10)
-        row_lay.setSpacing(4)
+        row_lay.setSpacing(5)
         top = QHBoxLayout()
         t_lbl = QLabel(title)
         t_lbl.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
@@ -450,9 +519,12 @@ class BridgeWindow(QMainWindow):
         sub_lbl = QLabel("")
         sub_lbl.setObjectName("muted")
         sub_lbl.setWordWrap(True)
+        sub_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         row_lay.addLayout(top)
         row_lay.addWidget(sub_lbl)
         parent_lay.addWidget(sub_card)
+        if return_layout:
+            return t_lbl, sub_lbl, badge, row_lay
         return t_lbl, sub_lbl, badge
 
     def _build_devices_page(self) -> QWidget:
@@ -558,6 +630,23 @@ class BridgeWindow(QMainWindow):
         self.upnp_cb.toggled.connect(self._on_upnp_toggled)
         c_lay.addWidget(self.upnp_cb)
 
+        self.auto_tunnel_cb = QCheckBox("Auto-start Different Wi-Fi Remote Tunnel when PC Bridge launches")
+        self.auto_tunnel_cb.setChecked(pc_bridge.CONFIG.auto_tunnel)
+        self.auto_tunnel_cb.toggled.connect(self._on_auto_tunnel_toggled)
+        c_lay.addWidget(self.auto_tunnel_cb)
+
+        fw_row = QHBoxLayout()
+        self.fw_lbl = QLabel("Checking Firewall status…")
+        self.fw_lbl.setObjectName("muted")
+        self.fw_lbl.setWordWrap(True)
+        fw_row.addWidget(self.fw_lbl, 1)
+        if os.name == "nt":
+            self.fw_btn = QPushButton("Allow Firewall Port")
+            self.fw_btn.clicked.connect(self._allow_firewall)
+            fw_row.addWidget(self.fw_btn)
+        c_lay.addLayout(fw_row)
+        self._refresh_firewall_status()
+
         port_lbl = QLabel(f"Listening TCP Port: {self.ctrl.port}   •   Discovery UDP Port: {pc_bridge.DISCOVERY_PORT}")
         port_lbl.setObjectName("muted")
         c_lay.addWidget(port_lbl)
@@ -599,7 +688,7 @@ class BridgeWindow(QMainWindow):
                 info.addWidget(meta_lbl)
 
                 mode_pill = QLabel(d["mode"])
-                mode_pill.setObjectName("badgeOk" if d["mode"] == "USB" else "badgeAmber")
+                mode_pill.setObjectName("badgeOk" if d["mode"] == "USB" else "badgePurple")
 
                 disc_btn = QPushButton("Disconnect")
                 disc_btn.setObjectName("warn")
@@ -716,16 +805,46 @@ class BridgeWindow(QMainWindow):
         self.ctrl.refresh_remote_mapping()
         self.refresh_ui()
 
+    def _on_auto_tunnel_toggled(self, checked: bool) -> None:
+        pc_bridge.CONFIG.set_auto_tunnel(checked)
+        if checked:
+            pc_bridge.start_remote_tunnel(self.ctrl.port, auto_download=True)
+        self.refresh_ui()
+
+    def _toggle_remote_tunnel(self) -> None:
+        with pc_bridge._TUNNEL_LOCK:
+            st = pc_bridge.TUNNEL_STATUS.get("state", "stopped")
+        if st in ("running", "starting", "downloading"):
+            pc_bridge.stop_remote_tunnel()
+        else:
+            pc_bridge.start_remote_tunnel(self.ctrl.port, auto_download=True)
+        self.refresh_ui()
+
+    def _refresh_conn_code(self) -> None:
+        pc_bridge.schedule_conn_code_publish(force=True)
+        self.refresh_ui()
+
+    def _refresh_firewall_status(self) -> None:
+        ok, msg = pc_bridge.check_firewall_rule(self.ctrl.port)
+        self.fw_lbl.setText(f"Firewall: {msg}")
+        if hasattr(self, "fw_btn"):
+            self.fw_btn.setText("Re-apply Rule" if ok else "Allow Firewall Port")
+
+    def _allow_firewall(self) -> None:
+        ok, msg = pc_bridge.ensure_windows_firewall_rule(self.ctrl.port)
+        self._refresh_firewall_status()
+        QMessageBox.information(self, pc_bridge.APP_NAME, msg)
+
     def refresh_ui(self) -> None:
         code = pc_bridge.CONFIG.pair_code
         if self._code_visible:
             self.code_display.setText(" ".join(code))
-            self.toggle_code_btn.setText("Hide Code")
-            self.act_tray_code.setText(f"Hide Code ({code})")
+            self.toggle_code_btn.setText("Hide Codes")
+            self.act_tray_code.setText(f"Hide Codes ({code})")
         else:
             self.code_display.setText("• • • • • •")
-            self.toggle_code_btn.setText("Show Code")
-            self.act_tray_code.setText("Show Pairing Code")
+            self.toggle_code_btn.setText("Show Codes")
+            self.act_tray_code.setText("Show Codes")
 
         devices = pc_bridge.connected_devices_snapshot()
         with pc_bridge.CONFIG.lock:
@@ -751,7 +870,7 @@ class BridgeWindow(QMainWindow):
         if usbs:
             self.usb_row_badge.setText("Connected")
             self.usb_row_badge.setObjectName("badgeOk")
-            self.usb_row_sub.setText(f"ADB tunnel active ({', '.join(usbs)}) — auto-connects locally")
+            self.usb_row_sub.setText(f"ADB tunnel active ({', '.join(usbs)}) — tap USB Cable on Android & enter code")
         else:
             self.usb_row_badge.setText("Waiting")
             self.usb_row_badge.setObjectName("badgeMuted")
@@ -770,23 +889,76 @@ class BridgeWindow(QMainWindow):
             self.lan_row_sub.setText("No Wi-Fi / Ethernet IP detected")
         self.lan_row_badge.style().polish(self.lan_row_badge)
 
-        # Mode 3: Different Wi-Fi (UPnP / Tailscale / Direct WAN)
+        # Mode 3: Different Wi-Fi (2 Codes: Connection Code + Auth Code)
+        with pc_bridge._TUNNEL_LOCK:
+            tun = dict(pc_bridge.TUNNEL_STATUS)
+        with pc_bridge._CONN_CODE_LOCK:
+            cc = dict(pc_bridge.CONN_CODE_STATUS)
         ts = pc_bridge.tailscale_ips()
         ext_ip = upnp.get("external_ip", "")
         endpoints = []
+        primary_diff_url = ""
+        if tun.get("state") == "running" and tun.get("url"):
+            primary_diff_url = tun["url"]
+            endpoints.append("Remote Tunnel online")
         if ts:
-            endpoints.append(f"Tailscale: {ts[0]}:{self.ctrl.port}")
+            ts_url = f"http://{ts[0]}:{self.ctrl.port}"
+            if not primary_diff_url:
+                primary_diff_url = ts_url
+            endpoints.append("Tailscale ready")
         if ext_ip:
-            endpoints.append(f"Public UPnP: {ext_ip}:{self.ctrl.port}")
-        if endpoints:
-            self.diff_row_badge.setText("Ready")
-            self.diff_row_badge.setObjectName("badgeAmber")
-            self.diff_row_sub.setText("  |  ".join(endpoints) + "  (Enter address + 6-digit code in Different Wi-Fi)")
+            upnp_url = f"http://{ext_ip}:{self.ctrl.port}"
+            if not primary_diff_url:
+                primary_diff_url = upnp_url
+            endpoints.append("UPnP forwarded")
+
+        self._active_diff_url = primary_diff_url
+        self._active_conn_code = cc.get("code", "")
+        self.refresh_conn_code_btn.setEnabled(bool(primary_diff_url))
+
+        tun_state = tun.get("state", "stopped")
+        if tun_state in ("downloading", "starting"):
+            self.tunnel_btn.setText("Stop Tunnel")
+            self.tunnel_btn.setObjectName("warn")
+        elif tun_state == "running":
+            self.tunnel_btn.setText("Stop Tunnel")
+            self.tunnel_btn.setObjectName("danger")
         else:
+            self.tunnel_btn.setText("Start Remote Tunnel")
+            self.tunnel_btn.setObjectName("accent")
+        self.tunnel_btn.style().polish(self.tunnel_btn)
+
+        cc_state = cc.get("state", "idle")
+        if self._active_conn_code:
+            shown_cc = self._active_conn_code if self._code_visible else "• • • • •"
+            self.conn_code_display.setText(f"Connection Code:  {shown_cc}")
+            self.diff_row_badge.setText("Ready")
+            self.diff_row_badge.setObjectName("badgeOk")
+            hint = "" if self._code_visible else " (click Show Codes above to reveal)"
+            self.diff_row_sub.setText(
+                f"{' • '.join(endpoints)} — Type this Connection Code + Auth Code on Android{hint}."
+            )
+        elif cc_state == "publishing":
+            self.conn_code_display.setText("Connection Code:  Generating…")
+            self.diff_row_badge.setText("Preparing")
+            self.diff_row_badge.setObjectName("badgePurple")
+            self.diff_row_sub.setText(cc.get("detail") or "Generating Different Wi-Fi Connection Code…")
+        elif cc_state == "error":
+            self.conn_code_display.setText("Connection Code:  Unavailable")
+            self.diff_row_badge.setText("Error")
+            self.diff_row_badge.setObjectName("badgeMuted")
+            self.diff_row_sub.setText(cc.get("detail") or "Could not publish Connection Code — click New Conn Code to retry.")
+        elif tun_state in ("downloading", "starting", "error"):
+            self.conn_code_display.setText("Connection Code:  —")
+            self.diff_row_badge.setText("Connecting" if tun_state != "error" else "Error")
+            self.diff_row_badge.setObjectName("badgePurple" if tun_state != "error" else "badgeMuted")
+            self.diff_row_sub.setText(tun.get("detail") or "Preparing Remote Tunnel…")
+        else:
+            self.conn_code_display.setText("Connection Code:  —")
             self.diff_row_badge.setText("Setup")
             self.diff_row_badge.setObjectName("badgeMuted")
-            detail = upnp.get("detail") or "Enable UPnP on router or connect Tailscale/VPN on both devices"
-            self.diff_row_sub.setText(detail)
+            upnp_note = upnp.get("detail") or "Router UPnP unavailable"
+            self.diff_row_sub.setText(f"{upnp_note} — Click 'Start Remote Tunnel' to get a Different Wi-Fi Connection Code.")
         self.diff_row_badge.style().polish(self.diff_row_badge)
 
         self._refresh_device_lists(devices, blocked)

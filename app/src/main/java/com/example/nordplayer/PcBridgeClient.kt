@@ -17,23 +17,32 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class PcAuthException(message: String) : RuntimeException(message)
 class PcBlockedException(message: String) : RuntimeException(message)
 
 data class PcPing(
     val ok: Boolean,
+    val pcId: String = "",
     val host: String = "",
     val version: String = "",
     val mode: String = "",
+    val activeMode: String = "",
     val pairRequired: Boolean = false,
     val authenticated: Boolean = false,
     val sessionToken: String = "",
@@ -45,12 +54,28 @@ data class DiscoveredPc(
     val host: String,
     val url: String,
     val label: String = "Same Wi-Fi",
-    val quickId: String = ""
+    val quickId: String = "",
+    val pcId: String = ""
 )
 
 data class BlockedPc(
     val url: String,
     val host: String
+)
+
+data class ConnectedPcSession(
+    val url: String,
+    val host: String,
+    val modeLabel: String,
+    val pcId: String = "",
+    val connectedAtMs: Long = System.currentTimeMillis()
+)
+
+data class ResolvedConnTarget(
+    val urls: List<String>,
+    val host: String = "",
+    val pcId: String = "",
+    val error: String? = null
 )
 
 data class PcRootItem(
@@ -112,6 +137,9 @@ class PcBridgeClient(private val context: Context) {
             val prefix = primaryLocalSubnetPrefix()
             if (prefix != null) return "http://$prefix$lastOctet:8765"
         }
+        if (!s.contains(':') && (s.contains(".trycloudflare.com", ignoreCase = true) || s.contains(".ts.net", ignoreCase = true))) {
+            return "https://$s"
+        }
         return if (s.contains(':')) "http://$s" else "http://$s:8765"
     }
 
@@ -145,15 +173,110 @@ class PcBridgeClient(private val context: Context) {
         return ip.substringBeforeLast('.') + "."
     }
 
+    private fun isSamePcIdentity(pcIdA: String, hostA: String, urlA: String, pcIdB: String, hostB: String, urlB: String): Boolean {
+        if (urlA.isNotBlank() && urlB.isNotBlank() && urlA.trimEnd('/').equals(urlB.trimEnd('/'), ignoreCase = true)) {
+            return true
+        }
+        if (pcIdA.isNotBlank() && pcIdB.isNotBlank()) {
+            return pcIdA.equals(pcIdB, ignoreCase = true)
+        }
+        return hostA.isNotBlank() && hostB.isNotBlank() && hostA.equals(hostB, ignoreCase = true)
+    }
+
+    fun findSavedSessionForPc(pcId: String = "", host: String = "", url: String = ""): ConnectedPcSession? =
+        synchronized(activeSessions) {
+            activeSessions.firstOrNull { isSamePcIdentity(it.pcId, it.host, it.url, pcId, host, url) }
+        }
+
+    fun isPcAlreadyConnected(pcId: String = "", host: String = "", url: String = ""): Boolean =
+        findSavedSessionForPc(pcId, host, url) != null
+
+    fun savedConnectedPcs(): List<ConnectedPcSession> = synchronized(activeSessions) {
+        activeSessions.toList()
+    }
+
+    fun rememberConnectedPc(url: String, host: String, modeLabel: String, pcId: String = "") {
+        val clean = url.trim().trimEnd('/')
+        if (clean.isEmpty()) return
+        val label = modeLabel.ifBlank {
+            when {
+                clean.contains("127.0.0.1") -> "USB Cable"
+                clean.startsWith("https://") -> "Different Wi-Fi"
+                else -> "Same Wi-Fi"
+            }
+        }
+        if (!clean.contains("127.0.0.1") && !clean.startsWith("https://")) {
+            prefs.edit().putString("last_lan_url", clean).apply()
+        }
+        synchronized(activeSessions) {
+            activeSessions.removeAll { isSamePcIdentity(it.pcId, it.host, it.url, pcId, host, clean) }
+            activeSessions.add(0, ConnectedPcSession(clean, host.ifBlank { "PC" }, label, pcId))
+        }
+        if (!clean.startsWith("https://")) {
+            startPresenceMonitor(clean)
+        }
+    }
+
+    fun forgetConnectedPc(url: String = baseUrl) {
+        val clean = url.trim().trimEnd('/')
+        stopPresenceMonitor(clean)
+        synchronized(activeSessions) {
+            activeSessions.removeAll { it.url.equals(clean, ignoreCase = true) }
+        }
+    }
+
     fun getSessionToken(url: String = baseUrl): String =
-        prefs.getString("tok_${url.trim().trimEnd('/')}", "") ?: ""
+        sessionTokens[url.trim().trimEnd('/')] ?: ""
 
     fun setSessionToken(token: String, url: String = baseUrl) {
-        prefs.edit().putString("tok_${url.trim().trimEnd('/')}", token.trim()).apply()
+        val clean = url.trim().trimEnd('/')
+        val t = token.trim()
+        if (clean.isNotEmpty() && t.isNotEmpty()) {
+            sessionTokens[clean] = t
+        }
     }
 
     fun clearSessionToken(url: String = baseUrl) {
-        prefs.edit().remove("tok_${url.trim().trimEnd('/')}").apply()
+        sessionTokens.remove(url.trim().trimEnd('/'))
+    }
+
+    private fun startPresenceMonitor(cleanUrl: String) {
+        val tok = getSessionToken(cleanUrl)
+        if (tok.isEmpty() || presenceConns.containsKey(cleanUrl)) return
+        thread(isDaemon = true) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = openOn(cleanUrl, "/api/presence", "GET", 2500, readTimeoutMs = 0)
+                if (presenceConns.putIfAbsent(cleanUrl, conn) != null) {
+                    conn.disconnect()
+                    return@thread
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    return@thread
+                }
+                val buf = ByteArray(64)
+                val stream = conn.inputStream
+                while (isPcAlreadyConnected(url = cleanUrl)) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                }
+            } catch (_: Exception) {
+            } finally {
+                if (conn != null) {
+                    presenceConns.remove(cleanUrl, conn)
+                    try { conn.disconnect() } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    private fun stopPresenceMonitor(cleanUrl: String) {
+        presenceConns.remove(cleanUrl)?.let { conn ->
+            thread(isDaemon = true) {
+                try { conn.disconnect() } catch (_: Exception) {}
+            }
+        }
     }
 
     fun blockedPcs(): List<BlockedPc> {
@@ -193,6 +316,7 @@ class PcBridgeClient(private val context: Context) {
     fun blockPc(url: String = baseUrl, host: String = "") {
         val cleanUrl = url.trim().trimEnd('/')
         disconnect(cleanUrl)
+        forgetConnectedPc(cleanUrl)
         val current = blockedPcs().toMutableList()
         if (current.none { it.url.equals(cleanUrl, ignoreCase = true) }) {
             current += BlockedPc(cleanUrl, host.ifBlank { cleanUrl })
@@ -205,10 +329,11 @@ class PcBridgeClient(private val context: Context) {
         saveBlockedPcs(blockedPcs().filterNot { it.url.equals(cleanUrl, ignoreCase = true) })
     }
 
-    fun disconnect(url: String = baseUrl) {
+    fun disconnect(url: String = baseUrl, timeoutMs: Int = 1500) {
         val cleanUrl = url.trim().trimEnd('/')
+        stopPresenceMonitor(cleanUrl)
         try {
-            val conn = openOn(cleanUrl, "/api/disconnect", "POST", 1500)
+            val conn = openOn(cleanUrl, "/api/disconnect", "POST", timeoutMs, readTimeoutMs = timeoutMs)
             conn.doOutput = true
             conn.setFixedLengthStreamingMode(2)
             conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
@@ -217,6 +342,153 @@ class PcBridgeClient(private val context: Context) {
         } catch (_: Exception) {
         }
         clearSessionToken(cleanUrl)
+        forgetConnectedPc(cleanUrl)
+    }
+
+    fun disconnectAllBlocking(maxWaitMs: Long = 400L) {
+        val urls = linkedSetOf<String>()
+        savedConnectedPcs().forEach { urls += it.url.trim().trimEnd('/') }
+        sessionTokens.keys.forEach { urls += it }
+        if (urls.isEmpty()) return
+        val latch = CountDownLatch(urls.size)
+        for (u in urls) {
+            thread(isDaemon = true) {
+                try {
+                    disconnect(u, timeoutMs = 450)
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        try {
+            latch.await(maxWaitMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        presenceConns.keys.toList().forEach { stopPresenceMonitor(it) }
+        synchronized(activeSessions) { activeSessions.clear() }
+        sessionTokens.clear()
+    }
+
+    /**
+     * Resolves a short Different Wi-Fi Connection Code using the 6-digit Authorization Code.
+     */
+    fun resolveConnectionCode(rawConnCode: String, authCode: String): ResolvedConnTarget {
+        val clean = rawConnCode.trim()
+        if (clean.isEmpty()) return ResolvedConnTarget(emptyList(), error = "Enter the Different Wi-Fi Connection Code from your PC")
+        if (clean.contains('.') || clean.contains(':') || clean.contains('/')) {
+            return ResolvedConnTarget(listOf(resolveTargetUrl(clean)))
+        }
+
+        val slug = clean.removePrefix("#")
+        var lastErr: Exception? = null
+        var rawBlob = ""
+        for (attempt in 0..2) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL("https://paste.rs/$slug").openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 7000
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "AnyVideo-Android")
+                conn.setRequestProperty("Connection", "close")
+                val code = conn.responseCode
+                if (code == 404) {
+                    return ResolvedConnTarget(emptyList(), error = "Connection Code not found — check the code shown on your PC")
+                }
+                if (code !in 200..299) {
+                    lastErr = RuntimeException("HTTP $code")
+                    if (attempt < 2) {
+                        try { Thread.sleep(700) } catch (_: InterruptedException) {}
+                    }
+                    continue
+                }
+                rawBlob = conn.inputStream.bufferedReader().readText().trim()
+                break
+            } catch (e: Exception) {
+                lastErr = e
+                if (attempt < 2) {
+                    try { Thread.sleep(700) } catch (_: InterruptedException) {}
+                }
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        if (rawBlob.isEmpty()) {
+            return ResolvedConnTarget(emptyList(), error = "Cannot look up Connection Code (${lastErr?.message ?: "network error"})")
+        }
+
+        val parts = rawBlob.split('.')
+        if (parts.size != 4 || parts[0] != "AV1") {
+            return ResolvedConnTarget(emptyList(), error = "Invalid Connection Code format")
+        }
+        return try {
+            val dec = Base64.getUrlDecoder()
+            val nonce = dec.decode(parts[1])
+            val tag = dec.decode(parts[2])
+            val cipher = dec.decode(parts[3])
+            val codeBytes = authCode.trim().toByteArray(Charsets.UTF_8)
+
+            val encDigest = MessageDigest.getInstance("SHA-256")
+            encDigest.update("anyvideo-conn-enc-v1:".toByteArray(Charsets.UTF_8))
+            encDigest.update(codeBytes)
+            encDigest.update(':'.code.toByte())
+            encDigest.update(nonce)
+            val encKey = encDigest.digest()
+
+            val macKeyDigest = MessageDigest.getInstance("SHA-256")
+            macKeyDigest.update("anyvideo-conn-mac-v1:".toByteArray(Charsets.UTF_8))
+            macKeyDigest.update(codeBytes)
+            macKeyDigest.update(':'.code.toByte())
+            macKeyDigest.update(nonce)
+            val macKey = macKeyDigest.digest()
+
+            val hmac = Mac.getInstance("HmacSHA256")
+            hmac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            hmac.update("AV1".toByteArray(Charsets.UTF_8))
+            hmac.update(nonce)
+            hmac.update(cipher)
+            val expectedTag = hmac.doFinal().copyOf(16)
+            if (!MessageDigest.isEqual(tag, expectedTag)) {
+                return ResolvedConnTarget(emptyList(), error = "Wrong 6-digit Authorization Code for this Connection Code")
+            }
+
+            val plain = ByteArray(cipher.size)
+            var offset = 0
+            var blockIdx = 0
+            val ctr = MessageDigest.getInstance("SHA-256")
+            while (offset < cipher.size) {
+                ctr.reset()
+                ctr.update(encKey)
+                ctr.update(((blockIdx ushr 24) and 0xFF).toByte())
+                ctr.update(((blockIdx ushr 16) and 0xFF).toByte())
+                ctr.update(((blockIdx ushr 8) and 0xFF).toByte())
+                ctr.update((blockIdx and 0xFF).toByte())
+                val ks = ctr.digest()
+                val n = minOf(ks.size, cipher.size - offset)
+                for (i in 0 until n) {
+                    plain[offset + i] = (cipher[offset + i].toInt() xor ks[i].toInt()).toByte()
+                }
+                offset += n
+                blockIdx++
+            }
+            val json = JSONObject(String(plain, Charsets.UTF_8))
+            val arr = json.optJSONArray("urls") ?: JSONArray()
+            val urls = buildList {
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i).trim()
+                    if (u.isNotEmpty()) add(u)
+                }
+            }
+            val host = json.optString("host", "")
+            val pcId = json.optString("pcId", "")
+            if (urls.isEmpty()) {
+                ResolvedConnTarget(emptyList(), host, pcId, "PC has no active Different Wi-Fi tunnel right now")
+            } else {
+                ResolvedConnTarget(urls, host, pcId, null)
+            }
+        } catch (_: Exception) {
+            ResolvedConnTarget(emptyList(), error = "Invalid Connection Code or wrong Authorization Code")
+        }
     }
 
     fun pair(code: String, targetUrl: String = baseUrl): Pair<Boolean, String> {
@@ -281,14 +553,14 @@ class PcBridgeClient(private val context: Context) {
         }
     }
 
-    fun discoverLanLaptops(timeoutMs: Int = 1400): List<DiscoveredPc> {
+    fun discoverLanLaptops(timeoutMs: Int = 1800): List<DiscoveredPc> {
         val found = ConcurrentHashMap<String, DiscoveredPc>()
         val ifaces = activeLanInterfaces()
 
         try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
-                sock.soTimeout = 320
+                sock.soTimeout = 130
                 val probe = "ANYVIDEO_DISCOVER".toByteArray(Charsets.UTF_8)
                 val targets = linkedSetOf<InetAddress>(InetAddress.getByName("255.255.255.255"))
                 ifaces.mapNotNullTo(targets) { it.broadcast }
@@ -298,14 +570,26 @@ class PcBridgeClient(private val context: Context) {
                     } catch (_: Exception) {
                     }
                 }
-                val deadline = System.currentTimeMillis() + minOf(550, timeoutMs)
+                var secondSent = false
+                val startAt = System.currentTimeMillis()
+                var deadline = startAt + minOf(550, timeoutMs)
                 val buf = ByteArray(1024)
                 while (System.currentTimeMillis() < deadline) {
+                    if (!secondSent && found.isEmpty() && System.currentTimeMillis() - startAt >= 130L) {
+                        secondSent = true
+                        for (dst in targets) {
+                            try {
+                                sock.send(DatagramPacket(probe, probe.size, dst, DISCOVERY_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
                     try {
                         val resp = DatagramPacket(buf, buf.size)
                         sock.receive(resp)
                         val json = JSONObject(String(resp.data, 0, resp.length, Charsets.UTF_8))
                         val host = json.optString("host", resp.address.hostAddress ?: "PC")
+                        val pcId = json.optString("pcId", "")
                         val port = json.optInt("port", 8765)
                         val senderIp = resp.address.hostAddress
                         val ips = buildList {
@@ -327,9 +611,13 @@ class PcBridgeClient(private val context: Context) {
                                 } else {
                                     "Same Wi-Fi"
                                 }
-                                found[url] = DiscoveredPc(host, url, label, quick)
+                                found[url] = DiscoveredPc(host, url, label, quick, pcId)
+                                deadline = minOf(deadline, System.currentTimeMillis() + 110L)
                             }
                         }
+                    } catch (_: SocketTimeoutException) {
+                        if (found.isNotEmpty()) break
+                        continue
                     } catch (_: Exception) {
                         break
                     }
@@ -338,8 +626,20 @@ class PcBridgeClient(private val context: Context) {
         } catch (_: Exception) {
         }
 
+        if (found.isEmpty()) {
+            val hintUrl = prefs.getString("last_lan_url", null)?.trim()?.trimEnd('/')
+            if (!hintUrl.isNullOrEmpty() && !isPcBlocked(hintUrl)) {
+                val p = pingUrl(hintUrl, 250)
+                if (p.ok && !isPcBlocked(hintUrl, p.host)) {
+                    val last = hintUrl.substringAfter("://").substringBefore(':').substringAfterLast('.')
+                    val label = if (p.mode.contains("USB", ignoreCase = true)) "USB Tethering" else "Same Wi-Fi"
+                    found[hintUrl] = DiscoveredPc(p.host.ifEmpty { "PC" }, hintUrl, label, last, p.pcId)
+                }
+            }
+        }
+
         if (found.isEmpty() && ifaces.isNotEmpty()) {
-            val pool = Executors.newFixedThreadPool(24)
+            val pool = Executors.newFixedThreadPool(48)
             for (iface in ifaces.take(2)) {
                 val prefix = iface.ip.substringBeforeLast('.') + "."
                 val myHost = iface.ip.substringAfterLast('.').toIntOrNull() ?: -1
@@ -351,13 +651,14 @@ class PcBridgeClient(private val context: Context) {
                         val url = "http://$candidateIp:8765"
                         if (isPcBlocked(url)) return@submit
                         try {
-                            val conn = openOn(url, "/api/ping", "GET", 250)
+                            val conn = openOn(url, "/api/ping", "GET", 240)
                             if (conn.responseCode == 200) {
                                 val body = conn.inputStream.bufferedReader().readText()
                                 val j = JSONObject(body)
                                 val host = j.optString("host", candidateIp)
+                                val pcId = j.optString("pcId", "")
                                 if (j.optBoolean("ok", false) && !isPcBlocked(url, host)) {
-                                    found[url] = DiscoveredPc(host, url, kindLabel, last.toString())
+                                    found[url] = DiscoveredPc(host, url, kindLabel, last.toString(), pcId)
                                 }
                             }
                             conn.disconnect()
@@ -368,7 +669,7 @@ class PcBridgeClient(private val context: Context) {
             }
             pool.shutdown()
             try {
-                pool.awaitTermination(timeoutMs.toLong().coerceAtLeast(1500L), TimeUnit.MILLISECONDS)
+                pool.awaitTermination(timeoutMs.toLong().coerceAtMost(1500L), TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
             }
             pool.shutdownNow()
@@ -410,49 +711,64 @@ class PcBridgeClient(private val context: Context) {
 
     fun ping(timeoutMs: Int = 900): PcPing = pingUrl(baseUrl, timeoutMs)
 
-    fun pingUrl(targetUrl: String, timeoutMs: Int = 900): PcPing {
+    fun pingUrl(targetUrl: String, timeoutMs: Int = 900, sendToken: Boolean = true): PcPing {
         val clean = targetUrl.trimEnd('/')
         if (isPcBlocked(clean)) return PcPing(ok = false, blockedByPc = true)
-        return try {
-            val conn = openOn(clean, "/api/ping", "GET", timeoutMs)
+        for (attempt in 0..1) {
             try {
-                val status = conn.responseCode
-                val body = (if (status in 200..299) conn.inputStream else conn.errorStream)
-                    ?.bufferedReader()?.readText().orEmpty()
-                val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
-                if (status == 403 && json.optBoolean("blocked", false)) {
-                    clearSessionToken(clean)
-                    return PcPing(ok = false, blockedByPc = true)
-                }
-                if ((status == 403 || status == 401) && json.optBoolean("disconnected", false)) {
-                    clearSessionToken(clean)
-                    return PcPing(ok = false, disconnectedByPc = true)
-                }
-                if (status !in 200..299) {
-                    PcPing(false)
-                } else {
+                val conn = openOn(clean, "/api/ping", "GET", timeoutMs, sendToken = sendToken)
+                try {
+                    val status = conn.responseCode
+                    val body = (if (status in 200..299) conn.inputStream else conn.errorStream)
+                        ?.bufferedReader()?.readText().orEmpty()
+                    val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                    if (status == 403 && json.optBoolean("blocked", false)) {
+                        clearSessionToken(clean)
+                        forgetConnectedPc(clean)
+                        return PcPing(ok = false, blockedByPc = true)
+                    }
+                    if ((status == 403 || status == 401) && json.optBoolean("disconnected", false)) {
+                        clearSessionToken(clean)
+                        forgetConnectedPc(clean)
+                        return PcPing(ok = false, disconnectedByPc = true)
+                    }
+                    if (status !in 200..299) {
+                        android.util.Log.w("AnyVideo", "pingUrl status=$status url=$clean body=${body.take(160)}")
+                        return PcPing(false)
+                    }
                     val tok = json.optString("sessionToken", "")
                     if (tok.isNotEmpty()) setSessionToken(tok, clean)
-                    PcPing(
+                    return PcPing(
                         ok = json.optBoolean("ok", false),
+                        pcId = json.optString("pcId", ""),
                         host = json.optString("host", "PC"),
                         version = json.optString("version", ""),
                         mode = json.optString("mode", ""),
+                        activeMode = json.optString("activeMode", ""),
                         pairRequired = json.optBoolean("pairRequired", false),
                         authenticated = json.optBoolean("authenticated", false),
                         sessionToken = tok
                     )
+                } finally {
+                    conn.disconnect()
                 }
-            } finally {
-                conn.disconnect()
+            } catch (e: java.io.IOException) {
+                if (attempt == 0) {
+                    try { Thread.sleep(100) } catch (_: InterruptedException) {}
+                    continue
+                }
+                android.util.Log.w("AnyVideo", "pingUrl err url=$clean: ${e.javaClass.simpleName}: ${e.message}")
+                return PcPing(false)
+            } catch (e: Exception) {
+                android.util.Log.w("AnyVideo", "pingUrl err url=$clean: ${e.javaClass.simpleName}: ${e.message}")
+                return PcPing(false)
             }
-        } catch (_: Exception) {
-            PcPing(false)
         }
+        return PcPing(false)
     }
 
     fun roots(): PcRoots {
-        val json = getJson("/api/roots", 3000)
+        val json = getJson("/api/roots", 6000)
         val shortcuts = buildList {
             val arr = json.optJSONArray("shortcuts") ?: return@buildList
             for (i in 0 until arr.length()) {
@@ -476,7 +792,7 @@ class PcBridgeClient(private val context: Context) {
     }
 
     fun list(path: String): PcListing {
-        val json = getJson("/api/list?path=${enc(path)}", 6000)
+        val json = getJson("/api/list?path=${enc(path)}", 10_000)
         val arr = json.optJSONArray("entries")
         val entries = mutableListOf<PcEntry>()
         if (arr != null) {
@@ -522,7 +838,7 @@ class PcBridgeClient(private val context: Context) {
         cancel: AtomicBoolean,
         onProgress: (done: Long, total: Long) -> Unit
     ): String {
-        val conn = open("/api/file?path=${enc(entry.path)}", "GET", 15_000)
+        val conn = open("/api/file?path=${enc(entry.path)}", "GET", 15_000, readTimeoutMs = 60_000)
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -535,12 +851,16 @@ class PcBridgeClient(private val context: Context) {
             if (Build.VERSION.SDK_INT >= 29) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
-                    put(MediaStore.Downloads.MIME_TYPE, entry.mime)
+                    put(MediaStore.Downloads.MIME_TYPE, entry.mime.ifBlank { "application/octet-stream" })
                     put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/AnyVideo")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw RuntimeException("Couldn't create destination file")
+                val uri = try {
+                    resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                } catch (_: Exception) {
+                    values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                } ?: throw RuntimeException("Couldn't create destination file")
                 try {
                     resolver.openOutputStream(uri)?.use { out ->
                         conn.inputStream.use { input ->
@@ -605,7 +925,7 @@ class PcBridgeClient(private val context: Context) {
         }
         if (fileSize < 0) throw RuntimeException("Could not determine file size for upload")
 
-        val conn = open("/api/upload?path=${enc(targetFolder)}&name=${enc(fileName)}", "PUT", 20_000)
+        val conn = open("/api/upload?path=${enc(targetFolder)}&name=${enc(fileName)}", "PUT", 20_000, readTimeoutMs = 60_000)
         try {
             conn.doOutput = true
             conn.setFixedLengthStreamingMode(fileSize)
@@ -651,20 +971,36 @@ class PcBridgeClient(private val context: Context) {
         onProgress(done, total)
     }
 
-    private fun open(pathAndQuery: String, method: String, timeoutMs: Int): HttpURLConnection =
-        openOn(baseUrl, pathAndQuery, method, timeoutMs)
+    private fun open(
+        pathAndQuery: String,
+        method: String,
+        timeoutMs: Int,
+        readTimeoutMs: Int = if (pathAndQuery.startsWith("/api/ping")) timeoutMs else timeoutMs.coerceAtLeast(30_000)
+    ): HttpURLConnection = openOn(baseUrl, pathAndQuery, method, timeoutMs, readTimeoutMs)
 
-    private fun openOn(targetUrl: String, pathAndQuery: String, method: String, timeoutMs: Int): HttpURLConnection {
+    private fun openOn(
+        targetUrl: String,
+        pathAndQuery: String,
+        method: String,
+        timeoutMs: Int,
+        readTimeoutMs: Int = if (pathAndQuery.startsWith("/api/ping")) timeoutMs else timeoutMs.coerceAtLeast(30_000),
+        sendToken: Boolean = true
+    ): HttpURLConnection {
         val clean = targetUrl.trimEnd('/')
         val conn = URL("$clean$pathAndQuery").openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = timeoutMs
-        conn.readTimeout = if (pathAndQuery.startsWith("/api/ping")) timeoutMs else timeoutMs.coerceAtLeast(30_000)
+        conn.readTimeout = readTimeoutMs
+        if (!pathAndQuery.startsWith("/api/file") && !pathAndQuery.startsWith("/api/speedtest")) {
+            conn.setRequestProperty("Connection", "close")
+        }
         conn.setRequestProperty("X-AnyVideo-Device-Id", deviceId)
         conn.setRequestProperty("X-AnyVideo-Device-Name", deviceName)
-        val tok = getSessionToken(clean)
-        if (tok.isNotEmpty()) {
-            conn.setRequestProperty("X-AnyVideo-Session", tok)
+        if (sendToken) {
+            val tok = getSessionToken(clean)
+            if (tok.isNotEmpty()) {
+                conn.setRequestProperty("X-AnyVideo-Session", tok)
+            }
         }
         return conn
     }
@@ -673,26 +1009,44 @@ class PcBridgeClient(private val context: Context) {
         val j = try { JSONObject(body) } catch (_: Exception) { null }
         if (code == 403 && j?.optBoolean("blocked", false) == true) {
             clearSessionToken()
+            forgetConnectedPc()
             throw PcBlockedException(j.optString("error", "This device is blocked by the PC."))
         }
         if (code == 401) {
             clearSessionToken()
+            forgetConnectedPc()
             throw PcAuthException(j?.optString("error", "Pairing code required") ?: "Pairing code required")
         }
     }
 
     private fun getJson(pathAndQuery: String, timeoutMs: Int): JSONObject {
-        val conn = open(pathAndQuery, "GET", timeoutMs)
-        try {
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.readText().orEmpty()
-            checkAuthOrBlocked(code, body)
-            if (code !in 200..299) throw RuntimeException(parseError(body, code))
-            return JSONObject(body)
-        } finally {
-            conn.disconnect()
+        var lastIo: Exception? = null
+        for (attempt in 0..1) {
+            val conn = open(pathAndQuery, "GET", timeoutMs)
+            try {
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText().orEmpty()
+                checkAuthOrBlocked(code, body)
+                if (code !in 200..299) throw RuntimeException(parseError(body, code))
+                return JSONObject(body)
+            } catch (e: PcAuthException) {
+                throw e
+            } catch (e: PcBlockedException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                lastIo = e
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(150)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
         }
+        throw lastIo ?: RuntimeException("Connection failed")
     }
 
     private fun postJsonOn(targetUrl: String, pathAndQuery: String, payload: JSONObject): JSONObject {
@@ -730,5 +1084,8 @@ class PcBridgeClient(private val context: Context) {
     companion object {
         const val DEFAULT_URL = "http://127.0.0.1:8765"
         const val DISCOVERY_PORT = 8766
+        private val activeSessions = Collections.synchronizedList(mutableListOf<ConnectedPcSession>())
+        private val sessionTokens = ConcurrentHashMap<String, String>()
+        private val presenceConns = ConcurrentHashMap<String, HttpURLConnection>()
     }
 }

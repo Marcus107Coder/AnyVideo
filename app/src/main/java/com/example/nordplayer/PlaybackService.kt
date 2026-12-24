@@ -60,9 +60,10 @@ class PlaybackService : MediaSessionService() {
         return START_NOT_STICKY
     }
 
-    // Swiping the app away from Recents stops playback and clears the notification immediately
+    // Swiping the app away from Recents stops playback, disconnects active PC sessions, and removes notification
     override fun onTaskRemoved(rootIntent: Intent?) {
         player?.pause()
+        PcBridgeClient(applicationContext).disconnectAllBlocking(350L)
         stopForeground(STOP_FOREGROUND_REMOVE)
         pauseAllPlayersAndStopSelf()
     }

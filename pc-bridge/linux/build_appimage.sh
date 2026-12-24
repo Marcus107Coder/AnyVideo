@@ -23,6 +23,7 @@ pyinstaller \
   --windowed \
   --name anyvideo-pc-bridge \
   --icon "$BRIDGE_DIR/pc_bridge_icon.png" \
+  --add-data "$BRIDGE_DIR/ic_launcher_fg.png:." \
   --paths "$BRIDGE_DIR" \
   "$BRIDGE_DIR/pc_bridge_app.py"
 
@@ -59,7 +60,7 @@ exec "$HERE/usr/bin/anyvideo-pc-bridge" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-OUT_APPIMAGE="$BRIDGE_DIR/AnyVideo-PC-Bridge-v1.1-x86_64.AppImage"
+OUT_APPIMAGE="$BRIDGE_DIR/AnyVideo-PC-Bridge-v1.2-x86_64.AppImage"
 if command -v appimagetool >/dev/null 2>&1; then
   ARCH=x86_64 appimagetool "$APPDIR" "$OUT_APPIMAGE"
   echo "Built: $OUT_APPIMAGE"

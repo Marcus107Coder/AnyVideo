@@ -98,7 +98,7 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
     private fun mediaText(title: CharSequence): CharSequence {
         val out = SpannableStringBuilder()
         val white = Color.rgb(240, 240, 245)
-        val yellow = Color.rgb(255, 238, 60)
+        val neonPurple = Color.rgb(206, 126, 255)
         val cyan = Color.rgb(80, 240, 255)
         val green = Color.rgb(110, 245, 115)
         val pink = Color.rgb(255, 120, 215)
@@ -138,7 +138,7 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
         }
 
         // PotPlayer top lines
-        kv("Filename", title.toString(), yellow)
+        kv("Filename", title.toString(), neonPurple)
         out.append('\n')
         kv("Local Time", clockFmt.format(Date()), cyan)
         out.append(", ")
@@ -256,7 +256,7 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
             val f = g.getTrackFormat(idx)
             "${f.sampleMimeType?.substringAfter('/') ?: "sub"} (${f.language ?: "und"})"
         } ?: "Off"
-        kv("Sub / Tracks", "$activeSub  (${vCount}V / ${aCount}A / ${sCount}S)", yellow)
+        kv("Sub / Tracks", "$activeSub  (${vCount}V / ${aCount}A / ${sCount}S)", neonPurple)
         return out
     }
 
@@ -264,7 +264,7 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
     private fun deviceText(title: CharSequence): CharSequence {
         val out = SpannableStringBuilder()
         val white = Color.rgb(240, 240, 245)
-        val yellow = Color.rgb(255, 238, 60)
+        val neonPurple = Color.rgb(206, 126, 255)
         val cyan = Color.rgb(80, 240, 255)
         val green = Color.rgb(110, 245, 115)
         val pink = Color.rgb(255, 120, 215)
@@ -282,11 +282,11 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
             out.append('\n')
         }
 
-        kv("Device", "${Build.MANUFACTURER} ${Build.MODEL}", yellow)
+        kv("Device", "${Build.MANUFACTURER} ${Build.MODEL}", neonPurple)
         if (Build.VERSION.SDK_INT >= 31) {
-            kv("SoC", "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}", yellow)
+            kv("SoC", "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}", neonPurple)
         }
-        kv("OS", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})", yellow)
+        kv("OS", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})", neonPurple)
         out.append('\n')
 
         val cpu = Process.getElapsedCpuTime()

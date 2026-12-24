@@ -55,6 +55,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
@@ -71,10 +72,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.DataReader
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -94,7 +99,15 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -108,7 +121,9 @@ import kotlin.math.roundToInt
 private const val TAG = "AnyVideo"
 private const val PIP_ACTION = "com.example.nordplayer.PIP"
 private const val MSG_RELEASE_VIDEO_CODEC = 10001
-private val ACCENT = Color.rgb(255, 179, 0)
+private val ACCENT = Color.rgb(206, 126, 255)
+private val PILL_BG = 0xAA000000.toInt()
+private val PILL_RIM = 0x28FFFFFF
 
 @OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
@@ -117,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var audio: AudioManager
     private lateinit var topBar: LinearLayout
     private lateinit var titleText: TextView
+    private lateinit var specText: TextView
     private lateinit var hud: TextView
     private lateinit var library: LibraryView
     private lateinit var pcClient: PcBridgeClient
@@ -126,34 +142,97 @@ class MainActivity : ComponentActivity() {
     private var pcAuthenticated = true
     private var pcHostName = ""
     private var pcPollRunning = false
+    private var pcPollConsecutiveFailures = 0
+    private var orientationListener: OrientationEventListener? = null
+    private var lastSensorZone = 0
+    private var pendingSensorZone = 0
+    private var pendingSensorSinceMs = 0L
+    private var suppressSensorUntilMs = 0L
+
+    private fun currentPcStreamBaseUrl(): String? {
+        val u = current ?: return null
+        val scheme = u.scheme ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val auth = u.authority ?: return null
+        return "$scheme://$auth"
+    }
+
+    private fun isCurrentMediaFromPc(urlFilter: String = ""): Boolean {
+        val streamBase = currentPcStreamBaseUrl() ?: return false
+        val cleanFilter = urlFilter.trim().trimEnd('/')
+        if (cleanFilter.isEmpty()) return true
+        return streamBase.equals(cleanFilter, ignoreCase = true) ||
+            cleanFilter.equals(pcClient.baseUrl.trimEnd('/'), ignoreCase = true)
+    }
+
+    private fun hasActivePcState(): Boolean =
+        pcConnected || currentPcStreamBaseUrl() != null || pcClient.savedConnectedPcs().isNotEmpty()
+
     private val pcPollTask = object : Runnable {
         override fun run() {
             if (!pcPollRunning) return
-            if (current == null || mini) {
-                thread {
-                    val res = pcClient.ping(900)
-                    runOnUiThread {
-                        if (isDestroyed) return@runOnUiThread
-                        if (res.blockedByPc || res.disconnectedByPc) {
-                            pcConnected = false
-                            pcAuthenticated = false
-                            library.setPcConnected(false)
-                            if (pcBrowser.visibility == View.VISIBLE) {
-                                handlePcSessionEnded(
-                                    if (res.blockedByPc) "This phone is blocked by PC"
-                                    else "Disconnected by PC"
-                                )
-                            }
-                        } else {
-                            pcConnected = res.ok
-                            pcAuthenticated = !res.pairRequired || res.authenticated
-                            pcHostName = res.host
-                            library.setPcConnected(res.ok, res.host)
+            if (!hasActivePcState()) {
+                pcPollRunning = false
+                pcPollConsecutiveFailures = 0
+                return
+            }
+            val streamUrl = currentPcStreamBaseUrl()
+            val targetUrl = streamUrl ?: pcClient.baseUrl
+            val timeoutMs = if (targetUrl.startsWith("https://")) 3500 else 1000
+            val savedExtras = pcClient.savedConnectedPcs()
+                .map { it.url.trim().trimEnd('/') }
+                .filter { !it.equals(targetUrl.trimEnd('/'), ignoreCase = true) }
+            thread {
+                val res = pcClient.pingUrl(targetUrl, timeoutMs)
+                for (extraUrl in savedExtras) {
+                    val eTimeout = if (extraUrl.startsWith("https://")) 3500 else 900
+                    val eRes = pcClient.pingUrl(extraUrl, eTimeout)
+                    if (eRes.blockedByPc || eRes.disconnectedByPc || (eRes.ok && eRes.pairRequired && !eRes.authenticated)) {
+                        pcClient.clearSessionToken(extraUrl)
+                        pcClient.forgetConnectedPc(extraUrl)
+                    }
+                }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    val explicitlyEnded = res.blockedByPc ||
+                        res.disconnectedByPc ||
+                        (res.ok && res.pairRequired && !res.authenticated &&
+                            (pcConnected || streamUrl != null || pcClient.isPcAlreadyConnected(url = targetUrl)))
+                    if (explicitlyEnded) {
+                        pcPollConsecutiveFailures = 0
+                        pcClient.clearSessionToken(targetUrl)
+                        pcClient.forgetConnectedPc(targetUrl)
+                        val reason = when {
+                            res.blockedByPc -> "This phone is blocked by PC"
+                            else -> "Disconnected by PC"
                         }
+                        stopPlaybackOnPcDisconnect(
+                            targetUrl,
+                            reason,
+                            stayInConnectUi = (pcConnect.visibility == View.VISIBLE)
+                        )
+                    } else if (!res.ok && isCurrentMediaFromPc(targetUrl)) {
+                        pcPollConsecutiveFailures++
+                        if (pcPollConsecutiveFailures >= 2) {
+                            pcPollConsecutiveFailures = 0
+                            pcClient.clearSessionToken(targetUrl)
+                            pcClient.forgetConnectedPc(targetUrl)
+                            stopPlaybackOnPcDisconnect(
+                                targetUrl,
+                                "PC Bridge disconnected",
+                                stayInConnectUi = (pcConnect.visibility == View.VISIBLE)
+                            )
+                        }
+                    } else if (res.ok) {
+                        pcPollConsecutiveFailures = 0
+                        pcConnected = true
+                        pcAuthenticated = !res.pairRequired || res.authenticated
+                        pcHostName = res.host
+                        library.setPcConnected(pcAuthenticated, res.host)
                     }
                 }
             }
-            root.postDelayed(this, 3000)
+            root.postDelayed(this, if (streamUrl != null) 2000L else 3000L)
         }
     }
     private val askAccess =
@@ -180,18 +259,66 @@ class MainActivity : ComponentActivity() {
     private var wasMiniBeforePip = false
     private var lastBrowserWasPc = false
     private var manualOrientation: Int? = null
+    private var uiManualOrientation: Int? = null
+    private var trueBlackOled = true
     private var lastMediaSource: MediaSource? = null
     private var lastSelfBrightnessWriteMs = 0L
     private var brightnessRangeLogged = false
+    private fun isSystemAutoRotateOn(): Boolean =
+        Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
+
+    private fun defaultUiOrientation(): Int = uiManualOrientation ?: if (isSystemAutoRotateOn() && lastSensorZone == 2) {
+        ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+    } else {
+        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
+
+    private fun toggleHomeOrientation() {
+        val currentlyLandscape =
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val next = if (currentlyLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+        uiManualOrientation = next
+        requestedOrientation = next
+        Toast.makeText(this, if (currentlyLandscape) "Portrait" else "Landscape", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sheetBgColor(): Int = if (trueBlackOled) Color.BLACK else 0xF514121C.toInt()
+
+    private fun applyTrueBlackTheme(on: Boolean) {
+        trueBlackOled = on
+        uiPrefs.edit().putBoolean("true_black_oled", on).apply()
+        if (::root.isInitialized) root.setBackgroundColor(if (on) Color.BLACK else 0xFF0E0C14.toInt())
+        if (::library.isInitialized) library.applyTheme(on)
+        if (::pcBrowser.isInitialized) pcBrowser.applyTheme(on)
+        if (::pcConnect.isInitialized) pcConnect.applyTheme(on)
+        if (::statsTabMedia.isInitialized) styleStatsTabs()
+    }
+
     private val settingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
             val key = uri?.lastPathSegment ?: ""
             when (key) {
-                Settings.System.ACCELEROMETER_ROTATION,
-                Settings.System.USER_ROTATION -> {
+                Settings.System.ACCELEROMETER_ROTATION -> {
                     manualOrientation = null
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-                    Log.i(TAG, "system rotation setting changed ($key) -> synced FULL_USER")
+                    requestedOrientation = if (current == null || mini || isAudioOnlyItem) {
+                        defaultUiOrientation()
+                    } else if (isSystemAutoRotateOn()) {
+                        ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    } else {
+                        autoOrientationForCurrentMedia()
+                    }
+                    Log.i(TAG, "system auto-rotate changed -> resynced orientation")
+                }
+                Settings.System.USER_ROTATION -> {
+                    if (current == null || mini || isAudioOnlyItem) {
+                        manualOrientation = null
+                        requestedOrientation = defaultUiOrientation()
+                        Log.i(TAG, "system user_rotation changed outside video -> resynced UI orientation")
+                    }
                 }
                 Settings.System.SCREEN_BRIGHTNESS,
                 Settings.System.SCREEN_BRIGHTNESS_MODE,
@@ -212,6 +339,28 @@ class MainActivity : ComponentActivity() {
     private var audioOnly = false
     private var isAudioOnlyItem = false
     private var orientationAppliedForTracks = false
+    private var orientationAppliedForVideo = false
+    private var videoIsPortrait = false
+    private var currentPlaylist: List<PlaylistEntry> = emptyList()
+    private var currentPlaylistIndex = -1
+    private lateinit var centerPrevBtn: ImageButton
+    private lateinit var centerPlayBtn: ImageButton
+    private lateinit var centerNextBtn: ImageButton
+    private lateinit var timeBarRow: LinearLayout
+    private lateinit var timeStartText: TextView
+    private lateinit var timeEndText: TextView
+    private var leftRemaining = false
+    private var rightRemaining = false
+    private var scrubbingPosMs: Long? = null
+    private val tickTimeRow = object : Runnable {
+        override fun run() {
+            if (timeBarRow.visibility != View.VISIBLE || current == null || mini) return
+            refreshTimestamps()
+            timeBarRow.postDelayed(this, 450)
+        }
+    }
+    private lateinit var topPillsRow: LinearLayout
+    private lateinit var topMoreBtn: ImageButton
     private lateinit var audioCard: LinearLayout
     private lateinit var audioCardTitle: TextView
     private lateinit var audioCardMeta: TextView
@@ -221,6 +370,23 @@ class MainActivity : ComponentActivity() {
     private val smoothEase = PathInterpolator(0.2f, 0f, 0f, 1f)
     private lateinit var root: FrameLayout
     private lateinit var quality: TextView
+    private lateinit var boostPill: TextView
+    private lateinit var sideLockBtn: ImageButton
+    private lateinit var leftSeekHud: TextView
+    private lateinit var rightSeekHud: TextView
+    private val hideSeekHuds = Runnable {
+        leftSeekHud.visibility = View.GONE
+        rightSeekHud.visibility = View.GONE
+        lastSeekSide = 0
+        accumulatedSeekSec = 0
+    }
+    private val uiPrefs by lazy { getSharedPreferences("player_ui", Context.MODE_PRIVATE) }
+    private var seekStepSec = 10
+    private var subScale = 1.0f
+    private var subStyleIdx = 0
+    private var lastSeekSide = 0
+    private var lastSeekTapMs = 0L
+    private var accumulatedSeekSec = 0
     private lateinit var miniControls: FrameLayout
     private lateinit var miniOverlay: FrameLayout
     private lateinit var miniPlayBtn: ImageButton
@@ -244,13 +410,14 @@ class MainActivity : ComponentActivity() {
     private val backToLibrary = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() = minimize()
     }
-    private enum class FitMode { FIT, CROP, ORIGINAL }
+    private enum class FitMode { FIT, CROP, STRETCH, ORIGINAL }
     private var fitMode = FitMode.FIT
     private var pinchScale = 1f
+    private var aspectOverride: Float? = null
     private var screenLocked = false
     private var playbackSpeed = 1f
     private lateinit var fitBtn: TextView
-    private lateinit var statsBtn: TextView
+    private lateinit var fitIconBtn: ImageButton
     private lateinit var speedBtn: TextView
     private lateinit var unlockChip: LinearLayout
     private val hideUnlockChip = Runnable { unlockChip.visibility = View.GONE }
@@ -269,7 +436,7 @@ class MainActivity : ComponentActivity() {
     private var av1WarnedUri: Uri? = null
     private var dolbyWarnedUri: Uri? = null
     private val hasHwAv1 by lazy { hasHardwareDecoder("video/av01") }
-    private val hasHwDv by lazy { hasHardwareDecoder("video/dolby-vision") }
+    private val hasDolbyVisionDecoder by lazy { hasAnyDecoder(MimeTypes.VIDEO_DOLBY_VISION) }
     private lateinit var hdrBtn: TextView
 
     private inner class HdrVideoRenderer(
@@ -342,6 +509,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private var booster: LoudnessEnhancer? = null
+    private var audioSessionId = 0
     private var current: Uri? = null
     private lateinit var stats: Stats
     private lateinit var statsPanel: LinearLayout
@@ -366,6 +534,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        seekStepSec = uiPrefs.getInt("seek_step_sec", 10).let { if (it == 5) 5 else 10 }
+        subScale = uiPrefs.getFloat("sub_scale", 1.0f).coerceIn(0.75f, 1.6f)
+        subStyleIdx = uiPrefs.getInt("sub_style", 0).coerceIn(0, 2)
+        trueBlackOled = uiPrefs.getBoolean("true_black_oled", true)
         applyWindowHdr(false)
         registerSystemSyncObservers()
         audio = getSystemService(AudioManager::class.java)
@@ -434,18 +606,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever container lacked Colour tags,
+                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata in HDR mode when container lacked Colour tags,
                 // and request hardware SDR tone-mapping via KEY_COLOR_TRANSFER_REQUEST on API 31+ when SDR mode is active.
                 val hdrInfo = streamHdrInfo
-                if (config.format.colorInfo == null && hdrInfo != null) {
-                    mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                    mf.setInteger(
-                        MediaFormat.KEY_COLOR_TRANSFER,
-                        if (hdrInfo.type == "HLG") MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_ST2084
-                    )
-                    mf.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                    hdrInfo.staticInfo?.let { bytes ->
-                        mf.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(bytes))
+                if (hdrModeEnabled && hdrInfo != null) {
+                    if (config.format.colorInfo == null) {
+                        mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                        mf.setInteger(
+                            MediaFormat.KEY_COLOR_TRANSFER,
+                            if (hdrInfo.type == "HLG") MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_ST2084
+                        )
+                        mf.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    }
+                    if (!mf.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) {
+                        hdrInfo.staticInfo?.let { bytes ->
+                            mf.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(bytes))
+                        }
                     }
                 }
                 val streamIsHdr = streamDetectedHdr != null ||
@@ -489,19 +665,10 @@ class MainActivity : ComponentActivity() {
                 allowedVideoJoiningTimeMs: Long,
                 out: ArrayList<Renderer>
             ) {
-                val dvAwareSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
-                    val direct = mediaCodecSelector.getDecoderInfos(mimeType, requiresSecure, requiresTunneling)
-                    if (direct.isNotEmpty() || !mimeType.equals("video/dolby-vision", ignoreCase = true)) {
-                        direct
-                    } else {
-                        // Fall back to HEVC HDR10 base layer for Dolby Vision P7/P8 when device lacks native DV decoder
-                        mediaCodecSelector.getDecoderInfos("video/hevc", requiresSecure, requiresTunneling)
-                    }
-                }
                 val vr = HdrVideoRenderer(
                     context,
                     getCodecAdapterFactory(),
-                    dvAwareSelector,
+                    mediaCodecSelector,
                     allowedVideoJoiningTimeMs,
                     enableDecoderFallback,
                     eventHandler,
@@ -514,17 +681,17 @@ class MainActivity : ComponentActivity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
-        // Large RAM buffer (300 MB) + 15s back-buffer with fast start/seek thresholds (0.5s start, 1.0s rebuffer)
+        // Extra-deep RAM buffer (400 MB) + 30s back-buffer to absorb Wi-Fi/USB jitter on high-bitrate 4K streams
         val loadControl = DefaultLoadControl.Builder()
-            .setTargetBufferBytes(300 * 1024 * 1024)
+            .setTargetBufferBytes(400 * 1024 * 1024)
             .setBufferDurationsMs(
-                15_000, // minBufferMs
-                60_000, // maxBufferMs
-                500,    // bufferForPlaybackMs (fast start)
-                1_000   // bufferForPlaybackAfterRebufferMs (faster seeks on large files)
+                25_000, // minBufferMs
+                90_000, // maxBufferMs
+                1_500,  // bufferForPlaybackMs (smooth start cushion)
+                2_500   // bufferForPlaybackAfterRebufferMs (prevents stutter after seeks)
             )
             .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(15_000, true)
+            .setBackBuffer(30_000, true)
             .build()
 
         player = ExoPlayer.Builder(this, renderers)
@@ -533,6 +700,7 @@ class MainActivity : ComponentActivity() {
             .setSeekForwardIncrementMs(10_000)
             .build()
         val sessionId = audio.generateAudioSessionId()
+        audioSessionId = sessionId
         player.setAudioSessionId(sessionId)
         stats = Stats(this, player)
         stats.audioSessionId = sessionId
@@ -556,98 +724,235 @@ class MainActivity : ComponentActivity() {
             }
         }
         view.clipToOutline = true
+        view.setControllerAnimationEnabled(true)
+        view.setControllerShowTimeoutMs(3000)
         view.setShowSubtitleButton(true)
         view.setShowNextButton(false)
         view.setShowPreviousButton(false)
+        // Reparent exo_subtitles out of exo_content_frame into exo_overlay so crop/zoom never clips subtitles
+        view.subtitleView?.let { sub ->
+            val overlay = view.overlayFrameLayout
+            if (overlay != null && sub.parent !== overlay) {
+                (sub.parent as? ViewGroup)?.removeView(sub)
+                overlay.addView(sub, FrameLayout.LayoutParams(-1, -1))
+            }
+            sub.setBottomPaddingFraction(0.08f)
+        }
+        applySubtitleStyle()
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame)
+            ?.addOnLayoutChangeListener { cf, l, t, r, b, ol, ot, or_, ob ->
+                if (!mini && !isInPictureInPictureMode && current != null &&
+                    (r - l != or_ - ol || b - t != ob - ot)
+                ) {
+                    applyPostLayoutFitTransform(cf)
+                }
+            }
+        // Subtle bottom vignette only so the video viewport stays cleanly unobstructed
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_controls_background)?.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0, 0, 0x88000000.toInt())
+        )
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_bottom_bar)?.apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(8), 0, dp(8), dp(4))
+            (layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.height = dp(44)
+                layoutParams = lp
+            }
+        }
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_time)?.apply {
+            background = null
+            setPadding(0, 0, 0, 0)
+        }
         view.findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)?.apply {
             setPlayedColor(ACCENT)
             setScrubberColor(ACCENT)
+            setBufferedColor(0x55FFFFFF)
+            setUnplayedColor(0x33FFFFFF)
+            (layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.bottomMargin = dp(40)
+                lp.leftMargin = dp(6)
+                lp.rightMargin = dp(6)
+                layoutParams = lp
+            }
+            addListener(object : androidx.media3.ui.TimeBar.OnScrubListener {
+                override fun onScrubStart(timeBar: androidx.media3.ui.TimeBar, position: Long) {
+                    scrubbingPosMs = position
+                    refreshTimestamps()
+                }
+                override fun onScrubMove(timeBar: androidx.media3.ui.TimeBar, position: Long) {
+                    scrubbingPosMs = position
+                    refreshTimestamps()
+                }
+                override fun onScrubStop(timeBar: androidx.media3.ui.TimeBar, position: Long, canceled: Boolean) {
+                    scrubbingPosMs = null
+                    refreshTimestamps()
+                }
+            })
         }
         addGestures()
         addControlIcons()
 
         titleText = label("", 15f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        val boost = pill("Boost") {}
-        boost.setOnClickListener {
-            try {
-                val effect = booster ?: LoudnessEnhancer(sessionId).also { booster = it }
-                val on = !effect.enabled
-                effect.setTargetGain(800) // 8 dB. Lower this if it sounds harsh
-                effect.enabled = on
-                stats.boostEnabled = on
-                stats.boostGainDb = if (on) 8f else 0f
-                boost.text = "Boost"
-                stylePill(boost, on)
-            } catch (e: RuntimeException) {
-                Toast.makeText(this, "Boost not supported", Toast.LENGTH_SHORT).show()
-            }
+        specText = label("", 11.5f).apply {
+            setTextColor(0xCCFFFFFF.toInt())
+            setShadowLayer(3f, 0f, 1f, 0xAA000000.toInt())
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        fitBtn = pill("Fit") { cycleFitMode() }
-        hdrBtn = pill("SDR") { toggleHdrMode() }.apply {
-            alpha = 0.4f
+        val titleStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(titleText)
+            addView(specText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(1) })
         }
-        statsBtn = pill("Stats") { toggleStats() }
-        speedBtn = pill("1×") { cycleSpeed() }.apply {
+        val boost = pill("Boost") { toggleAudioBoost() }
+        boostPill = boost
+        fitBtn = pill("Fit") { showDisplayDialog() }.apply {
             setOnLongClickListener {
-                setSpeed(1f)
+                cycleFitMode()
                 true
             }
         }
-        topBar = LinearLayout(this).apply {
+        hdrBtn = pill("SDR") { toggleHdrMode() }.apply {
+            alpha = 0.45f
+        }
+        speedBtn = pill("1×") { cycleSpeed() }.apply {
+            setOnLongClickListener {
+                setSpeed(1f, showNotice = true)
+                true
+            }
+        }
+        val rotateBtn = circleIcon(R.drawable.ic_rotate, "Rotate screen (long press for auto)") { togglePlayerRotation() }.apply {
+            setOnLongClickListener {
+                manualOrientation = null
+                requestedOrientation = autoOrientationForCurrentMedia()
+                showHud("Auto-rotate (synced)")
+                true
+            }
+        }
+        topPillsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(10), dp(10), dp(22))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xD8080A0F.toInt(), 0)
-            )
-            addView(
-                icon(R.drawable.ic_chevron_down, "Exit fullscreen") { minimize() },
-                LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(2) }
-            )
-            addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
             addView(fitBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
             addView(hdrBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
             addView(speedBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
-            addView(statsBtn.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+            addView(pill("Stats") { toggleStats() }.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
             addView(boost.apply { setPadding(dp(10), dp(5), dp(10), dp(5)); textSize = 12f }, gap())
+        }
+        topMoreBtn = circleIcon(R.drawable.ic_more_vert, "Player controls") { showTopBarOverflowDialog() }
+        val topMainRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             addView(
-                icon(R.drawable.ic_lock, "Lock screen controls") { setScreenLock(true) },
-                LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginStart = dp(4) }
+                circleIcon(R.drawable.ic_chevron_down, "Exit fullscreen") { minimize() },
+                LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(8) }
             )
-            addView(
-                icon(R.drawable.ic_rotate, "Rotate screen (long press for auto)") { togglePlayerRotation() }.apply {
-                    setOnLongClickListener {
-                        manualOrientation = null
-                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-                        showHud("Auto-rotate (synced)")
-                        true
-                    }
-                },
-                LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginStart = dp(2) }
+            addView(titleStack, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+            addView(topPillsRow)
+            addView(topMoreBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(4) })
+            addView(rotateBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(6) })
+        }
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(12), dp(10), dp(24))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xAA000000.toInt(), 0)
             )
+            addView(topMainRow, LinearLayout.LayoutParams(-1, -2))
             visibility = View.GONE
         }
+        ViewCompat.setOnApplyWindowInsetsListener(topBar) { v, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val isPort = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) <
+                (root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels)
+            val topPad = if (isPort) maxOf(dp(10), cutout.top + dp(4)) else dp(10)
+            v.setPadding(dp(10), topPad, dp(10), dp(20))
+            val lockLp = sideLockBtn.layoutParams as? FrameLayout.LayoutParams
+            if (lockLp != null) {
+                val targetLeft = if (!isPort) cutout.left + dp(14) else dp(16)
+                if (lockLp.leftMargin != targetLeft) {
+                    lockLp.leftMargin = targetLeft
+                    sideLockBtn.layoutParams = lockLp
+                }
+            }
+            insets
+        }
+        sideLockBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_lock)
+            contentDescription = "Lock screen controls"
+            setColorFilter(Color.WHITE)
+            background = pillBg(PILL_BG, 22)
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            setOnClickListener { setScreenLock(true) }
+        }
+        layoutTopBarForOrientation(
+            resources.displayMetrics.widthPixels < resources.displayMetrics.heightPixels
+        )
         view.setControllerVisibilityListener(
             PlayerView.ControllerVisibilityListener { v ->
                 if (current != null && !mini && !screenLocked) {
-                    topBar.animate().cancel()
-                    topBar.alpha = 1f
-                    topBar.visibility = v
-                    if (v == View.VISIBLE) topBar.bringToFront()
+                    if (v == View.VISIBLE) {
+                        val isPort = (root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) <
+                            (root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels)
+                        layoutTopBarForOrientation(isPort)
+                        syncCenterButtons()
+                    }
+                    setOverlayControlsVisible(v == View.VISIBLE)
                 }
             }
         )
 
-        hud = label("", 18f).apply {
-            setPadding(dp(22), dp(10), dp(22), dp(10))
-            background = GradientDrawable().apply {
-                setColor(0xD010131C.toInt())
-                setStroke(dp(1), 0x33FFFFFF)
-                cornerRadius = dp(24).toFloat()
+        fun timeLabel() = label("00:00", 12.5f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setShadowLayer(4f, 0f, 1f, 0xCC000000.toInt())
+            background = pillBg(0xAA000000.toInt(), 12)
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+        }
+        timeStartText = timeLabel().apply {
+            setOnClickListener {
+                leftRemaining = !leftRemaining
+                refreshTimestamps()
             }
+        }
+        timeEndText = timeLabel().apply {
+            setOnClickListener {
+                rightRemaining = !rightRemaining
+                refreshTimestamps()
+            }
+        }
+        timeBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(10), 0)
+            addView(timeStartText, LinearLayout.LayoutParams(-2, -2))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(timeEndText, LinearLayout.LayoutParams(-2, -2))
+            visibility = View.GONE
+        }
+
+        hud = label("", 17f).apply {
+            setPadding(dp(22), dp(10), dp(22), dp(10))
+            background = rounded(0xB3000000.toInt())
+            visibility = View.GONE
+        }
+        leftSeekHud = label("", 15f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = pillBg(0xCC000000.toInt(), 22)
+            visibility = View.GONE
+        }
+        rightSeekHud = label("", 15f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = pillBg(0xCC000000.toInt(), 22)
             visibility = View.GONE
         }
 
@@ -655,8 +960,8 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(9), dp(18), dp(9))
             background = GradientDrawable().apply {
-                setColor(0xCC12151E.toInt())
-                setStroke(dp(1), 0x66FFB300)
+                setColor(0xDD000000.toInt())
+                setStroke(dp(1), 0x88CE7EFF.toInt())
                 cornerRadius = dp(24).toFloat()
             }
             addView(
@@ -676,8 +981,12 @@ class MainActivity : ComponentActivity() {
 
         pcClient = PcBridgeClient(this)
         library = LibraryView(
-            this, ::play, ::openPicker, ::openPcBrowser,
-            { askAccess.launch(missingMediaPermissions().ifEmpty { mediaPermissionsAll() }) }
+            this,
+            ::playQueue,
+            ::openPicker,
+            ::openPcBrowser,
+            { askAccess.launch(missingMediaPermissions().ifEmpty { mediaPermissionsAll() }) },
+            ::toggleHomeOrientation
         ) { inFolder -> folderBack.isEnabled = inFolder }
         ViewCompat.setOnApplyWindowInsetsListener(library) { v, insets ->
             val bars = insets.getInsetsIgnoringVisibility(
@@ -689,28 +998,28 @@ class MainActivity : ComponentActivity() {
         pcBrowser = PcBrowserView(
             this,
             pcClient,
-            onPlayRemote = { uri, name, sizeBytes ->
+            onPlayRemote = { queue, index ->
                 lastBrowserWasPc = true
                 pcBrowser.visibility = View.GONE
                 syncBackCallbacks()
-                play(uri, remoteName = name, remoteSize = sizeBytes)
+                playQueue(queue, index)
             },
             onPickUploadFile = { uploadPicker.launch(arrayOf("*/*")) },
             onSwitchPc = { showPcConnectUi() },
             onDisconnectPc = {
                 val url = pcClient.baseUrl
                 thread { pcClient.disconnect(url) }
-                handlePcSessionEnded("Disconnected from PC")
+                stopPlaybackOnPcDisconnect(url, "Disconnected from PC", stayInConnectUi = false)
             },
             onBlockPc = { host ->
                 val url = pcClient.baseUrl
                 thread { pcClient.blockPc(url, host) }
-                handlePcSessionEnded("Blocked $host")
+                stopPlaybackOnPcDisconnect(url, "Blocked $host", stayInConnectUi = false)
             },
             onAuthRequired = {
                 pcAuthenticated = false
                 pcClient.clearSessionToken()
-                promptPairingCode(pcHostName.ifEmpty { "PC" })
+                showPcConnectUi()
             },
             onBrowsingFolder = {
                 lastBrowserWasPc = true
@@ -726,35 +1035,36 @@ class MainActivity : ComponentActivity() {
             val bars = insets.getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-            v.setPadding(bars.left + dp(16), bars.top + dp(12), bars.right + dp(16), bars.bottom)
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left + dp(16), bars.top + dp(12), bars.right + dp(16), maxOf(bars.bottom, ime.bottom))
             insets
         }
         pcConnect = PcConnectView(
             this,
             pcClient,
-            onConnected = { host, needsCode ->
+            onConnected = { host, _ ->
                 pcConnect.visibility = View.GONE
                 pcConnected = true
-                pcAuthenticated = !needsCode
+                pcAuthenticated = true
                 pcHostName = host
                 library.setPcConnected(true, host)
-                if (needsCode) {
-                    promptPairingCode(host)
-                } else {
-                    showPcBrowserUi()
-                }
+                showPcBrowserUi(resetToRoot = false, refreshAfterReconnect = true, host = host)
             },
             onClose = {
                 pcConnect.visibility = View.GONE
                 syncBackCallbacks()
                 library.refresh(hasVideoAccess(), hasAudioAccess())
+            },
+            onDisconnectedPc = { url, reason ->
+                stopPlaybackOnPcDisconnect(url, reason, stayInConnectUi = true)
             }
         ).apply { visibility = View.GONE }
         ViewCompat.setOnApplyWindowInsetsListener(pcConnect) { v, insets ->
             val bars = insets.getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
-            v.setPadding(bars.left + dp(16), bars.top + dp(12), bars.right + dp(16), bars.bottom)
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left + dp(16), bars.top + dp(12), bars.right + dp(16), maxOf(bars.bottom, ime.bottom))
             insets
         }
         // LIFO priority: backToLibrary (fullscreen) > pcBack (PC browser) > folderBack (local folder) > miniBack (root mini)
@@ -831,6 +1141,18 @@ class MainActivity : ComponentActivity() {
             bottomMargin = dp(52)
         })
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(timeBarRow, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+            bottomMargin = dp(64)
+        })
+        root.addView(sideLockBtn, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.START or Gravity.CENTER_VERTICAL).apply {
+            leftMargin = dp(16)
+        })
+        root.addView(leftSeekHud, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+            leftMargin = dp(84)
+        })
+        root.addView(rightSeekHud, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply {
+            rightMargin = dp(84)
+        })
         root.addView(hud, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.TOP).apply {
             topMargin = dp(70)
         })
@@ -845,7 +1167,7 @@ class MainActivity : ComponentActivity() {
             contentDescription = "Play or pause"
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0x77000000.toInt())
+                setColor(0x88000000.toInt())
             }
             setPadding(dp(6), dp(6), dp(6), dp(6))
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
@@ -853,12 +1175,15 @@ class MainActivity : ComponentActivity() {
                 if (player.isPlaying) player.pause() else player.play()
             }
         }
-        val miniCloseBtn = label("✕", 12f).apply {
-            gravity = Gravity.CENTER
+        val miniCloseBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_close)
+            contentDescription = "Close mini player"
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0x77000000.toInt())
+                setColor(0x88000000.toInt())
             }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
             setOnClickListener { showLibrary() }
         }
         miniOverlay = FrameLayout(this).apply {
@@ -908,21 +1233,76 @@ class MainActivity : ComponentActivity() {
                     val sw = root.width
                     val sh = root.height
                     if (isInPictureInPictureMode || sw < dp(240) || sh < dp(240)) return@post
+                    layoutTopBarForOrientation(sw < sh)
                     if (statsPanel.visibility == View.VISIBLE) resizeStatsPanel()
                     if (mini && !miniAnimating) placeMini()
                     if (!mini && !isInPictureInPictureMode && current != null) applyFitMode(false)
-                    else updateSubtitleLayoutForVideoScale()
                     if (current != null) updatePip()
                 }
             }
         }
         miniTouch()
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val zone = when {
+                    orientation in 0..26 || orientation >= 334 -> 1
+                    orientation in 64..116 || orientation in 244..296 -> 2
+                    else -> 0
+                }
+                if (zone == 0) {
+                    pendingSensorZone = 0
+                    return
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (now < suppressSensorUntilMs) {
+                    pendingSensorZone = 0
+                    lastSensorZone = 0
+                    return
+                }
+                if (zone != pendingSensorZone) {
+                    pendingSensorZone = zone
+                    pendingSensorSinceMs = now
+                    return
+                }
+                if (now - pendingSensorSinceMs < 420L) return
+                val prevZone = lastSensorZone
+                lastSensorZone = zone
+                if (current == null || mini || isInPictureInPictureMode || isAudioOnlyItem) {
+                    if (isSystemAutoRotateOn() && uiManualOrientation == null && !isInPictureInPictureMode && prevZone != 0 && prevZone != zone) {
+                        val uiTarget = if (zone == 2) {
+                            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        }
+                        if (requestedOrientation != uiTarget) {
+                            requestedOrientation = uiTarget
+                        }
+                    }
+                    return
+                }
+                if (screenLocked) return
+                if (prevZone != 0 && prevZone != zone) {
+                    manualOrientation = null
+                    val target = if (zone == 1) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
+                    if (requestedOrientation != target) {
+                        requestedOrientation = target
+                        layoutTopBarForOrientation(zone == 1)
+                        Log.i(TAG, "gyro orientation -> ${if (zone == 1) "PORTRAIT" else "LANDSCAPE"}")
+                    }
+                }
+            }
+        }
         ContextCompat.registerReceiver(
             this, pipReceiver, IntentFilter(PIP_ACTION), ContextCompat.RECEIVER_NOT_EXPORTED
         )
         setContentView(root)
         resetBrightnessToSystem()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        requestedOrientation = defaultUiOrientation()
         goFullscreen()
 
         intent?.data?.let(::play)
@@ -932,14 +1312,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        orientationListener?.enable()
         if (current != null && !isInPictureInPictureMode) {
             // Guarantee returning to the app never stays stuck in audio-only
             audioOnly = false
-            showVideo(true)
+            showVideo(!isAudioOnlyItem)
             view.visibility = View.VISIBLE
             enforceZOrder()
         }
-        if (current == null || mini) library.refresh(hasVideoAccess(), hasAudioAccess())
+        if (current == null || mini) {
+            manualOrientation = null
+            requestedOrientation = defaultUiOrientation()
+            library.refresh(hasVideoAccess(), hasAudioAccess())
+        }
         if (mini && miniControls.visibility == View.VISIBLE) {
             miniProgress.removeCallbacks(tickMiniProgress)
             tickMiniProgress.run()
@@ -958,14 +1343,18 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        stopPcPoll()
+        orientationListener?.disable()
+        if (!(isCurrentMediaFromPc() && player.isPlaying)) {
+            stopPcPoll()
+        }
         miniProgress.removeCallbacks(tickMiniProgress)
         resetBrightnessToSystem()
         super.onPause()
     }
 
     private fun startPcPollIfNeeded() {
-        if (current != null && !mini) return
+        if (!hasActivePcState() && current != null && !mini) return
+        if (!hasActivePcState()) return
         if (pcPollRunning) return
         pcPollRunning = true
         root.removeCallbacks(pcPollTask)
@@ -999,6 +1388,10 @@ class MainActivity : ComponentActivity() {
             if (isAudioOnlyItem) audioCard.bringToFront()
             statsPanel.bringToFront()
             topBar.bringToFront()
+            timeBarRow.bringToFront()
+            sideLockBtn.bringToFront()
+            leftSeekHud.bringToFront()
+            rightSeekHud.bringToFront()
             hud.bringToFront()
             unlockChip.bringToFront()
         }
@@ -1072,11 +1465,19 @@ class MainActivity : ComponentActivity() {
         // Keep center screen clean during audio playback (title stays in topBar, specs in Stats)
         audioCard.visibility = View.GONE
         fitBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
+        if (::fitIconBtn.isInitialized) fitIconBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         hdrBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
-        if (isAudioOnlyItem && quality.text == "--") {
-            quality.text = "AUDIO"
+        if (isAudioOnlyItem) {
+            sideLockBtn.visibility = View.GONE
+            if (quality.text == "--") quality.text = "AUDIO"
         }
         syncHdrDisplayState()
+    }
+
+    private fun autoOrientationForCurrentMedia(): Int = when {
+        isAudioOnlyItem -> defaultUiOrientation()
+        videoIsPortrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
 
     private fun showLibrary() {
@@ -1088,12 +1489,17 @@ class MainActivity : ComponentActivity() {
         hdrTimingPending = false
         hdrAvailable = false
         manualOrientation = null
+        uiManualOrientation = null
+        orientationAppliedForTracks = false
+        orientationAppliedForVideo = false
+        videoIsPortrait = false
+        isAudioOnlyItem = false
         mini = false
         miniAnimating = false
         wasMiniBeforePip = false
         audioOnly = false
-        isAudioOnlyItem = false
-        updateAudioOnlyUi()
+        setScreenLock(false)
+        setSpeed(1f, showNotice = false)
         applyWindowHdr(false)
         resetBrightnessToSystem()
         view.animate().cancel()
@@ -1102,6 +1508,7 @@ class MainActivity : ComponentActivity() {
         library.alpha = 1f
         fitMode = FitMode.FIT
         pinchScale = 1f
+        aspectOverride = null
         applyFitMode(false)
         miniProgress.removeCallbacks(tickMiniProgress)
         fillScreen()
@@ -1110,12 +1517,8 @@ class MainActivity : ComponentActivity() {
         view.visibility = View.GONE
         updatePip()
         backToLibrary.isEnabled = false
-        screenLocked = false
-        unlockChip.removeCallbacks(hideUnlockChip)
-        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
-        stylePill(statsBtn, false)
         hud.removeCallbacks(hideHud)
         hud.visibility = View.GONE
         syncHdrDisplayState()
@@ -1127,8 +1530,16 @@ class MainActivity : ComponentActivity() {
             stopService(Intent(this, PlaybackService::class.java))
         }
         showVideo(true)
-        topBar.visibility = View.GONE
+        setOverlayControlsVisible(false)
+        leftSeekHud.visibility = View.GONE
+        rightSeekHud.visibility = View.GONE
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
+        audioCard.visibility = View.GONE
         library.visibility = View.VISIBLE
+        if (lastBrowserWasPc && (!pcConnected || pcBrowser.isDisconnected())) {
+            lastBrowserWasPc = false
+        }
         if (lastBrowserWasPc) {
             pcBrowser.visibility = View.VISIBLE
             pcBrowser.setBottomSpace(0)
@@ -1136,9 +1547,10 @@ class MainActivity : ComponentActivity() {
             pcBrowser.visibility = View.GONE
             pcBrowser.setBottomSpace(0)
         }
+        pcConnect.visibility = View.GONE
         enforceZOrder()
         syncBackCallbacks()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        requestedOrientation = defaultUiOrientation()
         updateKeepScreenOn()
         startPcPollIfNeeded()
         if (!lastBrowserWasPc) library.refresh(hasVideoAccess(), hasAudioAccess())
@@ -1151,12 +1563,35 @@ class MainActivity : ComponentActivity() {
                 stats.displayHeight = videoSize.height
                 stats.pixelAspectRatio = videoSize.pixelWidthHeightRatio
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    val ar = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height
-                    miniAspect = ar.coerceIn(0.6f, 2.35f)
+                    val rot = player.videoFormat?.rotationDegrees ?: 0
+                    val portrait = if (videoSize.width == videoSize.height) false
+                    else videoSize.height > videoSize.width || (rot % 180 != 0 && videoSize.width > videoSize.height)
+                    val ar = if (rot % 180 != 0 && videoSize.width > videoSize.height) {
+                        videoSize.height.toFloat() / (videoSize.width * videoSize.pixelWidthHeightRatio)
+                    } else {
+                        (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height
+                    }
+                    miniAspect = ar.coerceIn(0.56f, 2.35f)
                     if (mini && !miniAnimating) placeMini()
+                    if (!isAudioOnlyItem && manualOrientation == null && !mini && !isInPictureInPictureMode &&
+                        (!orientationAppliedForVideo || portrait != videoIsPortrait)
+                    ) {
+                        orientationAppliedForVideo = true
+                        videoIsPortrait = portrait
+                        layoutTopBarForOrientation(portrait)
+                        suppressSensorUntilMs = SystemClock.elapsedRealtime() + 900L
+                        requestedOrientation = if (portrait) {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                        Log.i(TAG, "auto orientation ${if (portrait) "PORTRAIT" else "LANDSCAPE"} for ${videoSize.width}x${videoSize.height} rot=$rot")
+                    } else {
+                        videoIsPortrait = portrait
+                    }
+                    if (!mini && !isInPictureInPictureMode) applyFitMode(false)
                 }
                 refreshQualityBadge(videoSize.width, videoSize.height)
-                updateSubtitleLayoutForVideoScale()
                 updatePip()
             }
 
@@ -1166,20 +1601,22 @@ class MainActivity : ComponentActivity() {
                     val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
                     val hasAudio = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.length > 0 }
                     val detectedAudioOnly = !hasVideo && hasAudio
-                    if (!orientationAppliedForTracks || detectedAudioOnly != isAudioOnlyItem) {
+                    if (detectedAudioOnly && (!orientationAppliedForTracks || !isAudioOnlyItem)) {
                         orientationAppliedForTracks = true
-                        isAudioOnlyItem = detectedAudioOnly
+                        isAudioOnlyItem = true
                         updateAudioOnlyUi()
                         enforceZOrder()
                         updateKeepScreenOn()
                         updatePip()
                         if (manualOrientation == null && !mini && !isInPictureInPictureMode) {
-                            requestedOrientation = if (detectedAudioOnly) {
-                                ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-                            } else {
-                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            }
+                            requestedOrientation = defaultUiOrientation()
                         }
+                    } else if (!detectedAudioOnly && isAudioOnlyItem && hasVideo) {
+                        isAudioOnlyItem = false
+                        updateAudioOnlyUi()
+                        enforceZOrder()
+                        updateKeepScreenOn()
+                        updatePip()
                     }
                 }
                 val vf = player.videoFormat
@@ -1193,12 +1630,29 @@ class MainActivity : ComponentActivity() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 miniPlayBtn.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+                syncCenterButtons()
                 updateKeepScreenOn()
                 updatePip()
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 Log.e(TAG, "error ${error.errorCodeName}", error)
+                val uri = current
+                val isRemote = uri?.scheme == "http" || uri?.scheme == "https"
+                val isNetworkError = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+                if (isRemote && isNetworkError) {
+                    pcConnected = false
+                    pcAuthenticated = false
+                    library.setPcConnected(false, "")
+                    Toast.makeText(
+                        this@MainActivity,
+                        "PC Bridge disconnected",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return
+                }
                 Toast.makeText(
                     this@MainActivity,
                     "Can't play: ${error.errorCodeName}",
@@ -1215,6 +1669,7 @@ class MainActivity : ComponentActivity() {
                         applyFitMode(false)
                     }
                     refreshHdrState()
+                    syncCenterButtons()
                     Log.i(TAG, "ready seekable=${player.isCurrentMediaItemSeekable} " +
                         "pos=${player.currentPosition} duration=${player.duration}")
                 }
@@ -1388,14 +1843,10 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
                 if (view.isControllerFullyVisible) {
-                    topBar.visibility = View.GONE
+                    setOverlayControlsVisible(false)
                     view.hideController()
                 } else {
-                    // Sync top bar at the exact same frame as PlayerView controls (zero lag)
-                    topBar.animate().cancel()
-                    topBar.alpha = 1f
-                    topBar.visibility = View.VISIBLE
-                    topBar.bringToFront()
+                    setOverlayControlsVisible(true)
                     statsPanel.bringToFront()
                     hud.bringToFront()
                     view.showController()
@@ -1405,13 +1856,36 @@ class MainActivity : ComponentActivity() {
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (screenLocked || !player.isCurrentMediaItemSeekable) return true
-                if (e.x < view.width / 2) {
-                    player.seekBack()
-                    showHud("\u25C0\u25C0  10 s")
+                val w = view.width.coerceAtLeast(1)
+                val isLeft = e.x < w * 0.5f
+                val side = if (isLeft) -1 else 1
+                val now = SystemClock.elapsedRealtime()
+                if (side == lastSeekSide && now - lastSeekTapMs <= 950L) {
+                    accumulatedSeekSec += seekStepSec
                 } else {
-                    player.seekForward()
-                    showHud("10 s  \u25B6\u25B6")
+                    lastSeekSide = side
+                    accumulatedSeekSec = seekStepSec
                 }
+                lastSeekTapMs = now
+                val deltaMs = side * seekStepSec * 1000L
+                val dur = player.duration
+                val dest = if (dur > 0) (player.currentPosition + deltaMs).coerceIn(0L, dur)
+                else (player.currentPosition + deltaMs).coerceAtLeast(0L)
+                player.seekTo(dest)
+                refreshTimestamps()
+                if (isLeft) {
+                    rightSeekHud.visibility = View.GONE
+                    leftSeekHud.text = "«  -${accumulatedSeekSec}s"
+                    leftSeekHud.visibility = View.VISIBLE
+                    leftSeekHud.bringToFront()
+                } else {
+                    leftSeekHud.visibility = View.GONE
+                    rightSeekHud.text = "+${accumulatedSeekSec}s  »"
+                    rightSeekHud.visibility = View.VISIBLE
+                    rightSeekHud.bringToFront()
+                }
+                root.removeCallbacks(hideSeekHuds)
+                root.postDelayed(hideSeekHuds, 850)
                 return true
             }
 
@@ -1420,6 +1894,7 @@ class MainActivity : ComponentActivity() {
                 fast = true
                 player.setPlaybackSpeed(2f)
                 view.hideController()
+                setOverlayControlsVisible(false)
                 showHud("2× speed  ▶▶", false)
             }
 
@@ -1494,7 +1969,11 @@ class MainActivity : ComponentActivity() {
             }
         })
         view.setOnTouchListener { _, event ->
-            if (!mini && !screenLocked) scaleDetector.onTouchEvent(event)
+            if (screenLocked) {
+                detector.onTouchEvent(event)
+                return@setOnTouchListener true
+            }
+            if (!mini) scaleDetector.onTouchEvent(event)
             if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
                 val firstMulti = !multiTouchActive
                 multiTouchActive = true
@@ -1550,6 +2029,7 @@ class MainActivity : ComponentActivity() {
         val sh = root.height.coerceAtLeast(1).toFloat()
         val sx = 1f + (tw / sw - 1f) * p
         val sy = 1f + (th / sh - 1f) * p
+        view.clipToOutline = true
         view.pivotX = 0f
         view.pivotY = 0f
         view.scaleX = sx
@@ -1561,17 +2041,18 @@ class MainActivity : ComponentActivity() {
         val bg = if (lastBrowserWasPc) pcBrowser else library
         bg.visibility = View.VISIBLE
         bg.alpha = p
-        topBar.alpha = (1f - p * 2f).coerceIn(0f, 1f)
+        topBar.visibility = View.GONE
         view.hideController()
     }
 
     private fun cancelDragToMini() {
+        val bg = if (lastBrowserWasPc) pcBrowser else library
         val startScaleX = view.scaleX
         val startScaleY = view.scaleY
         val startTx = view.translationX
         val startTy = view.translationY
         val startRadius = miniCornerRadius
-        val startLibAlpha = library.alpha
+        val startBgAlpha = bg.alpha
         ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 200
             interpolator = smoothEase
@@ -1583,9 +2064,7 @@ class MainActivity : ComponentActivity() {
                 view.translationY = startTy * (1f - t)
                 miniCornerRadius = startRadius * (1f - t)
                 view.invalidateOutline()
-                val bg = if (lastBrowserWasPc) pcBrowser else library
-                bg.alpha = startLibAlpha * (1f - t)
-                topBar.alpha = t
+                bg.alpha = startBgAlpha * (1f - t)
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -1593,8 +2072,8 @@ class MainActivity : ComponentActivity() {
                     library.alpha = 1f
                     pcBrowser.visibility = View.GONE
                     pcBrowser.alpha = 1f
-                    topBar.alpha = 1f
                     miniCornerRadius = 0f
+                    view.clipToOutline = false
                     view.invalidateOutline()
                 }
             })
@@ -1606,14 +2085,9 @@ class MainActivity : ComponentActivity() {
         mini = true
         miniAnimating = true
         backToLibrary.isEnabled = false
-        screenLocked = false
-        unlockChip.removeCallbacks(hideUnlockChip)
-        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
-        stylePill(statsBtn, false)
         hud.visibility = View.GONE
-        audioCard.visibility = View.GONE
         topBar.visibility = View.GONE
         topBar.alpha = 1f
         view.hideController()
@@ -1777,7 +2251,8 @@ class MainActivity : ComponentActivity() {
         view.layoutParams = FrameLayout.LayoutParams(r.w, r.h, Gravity.TOP or Gravity.START)
         view.translationX = r.x
         view.translationY = r.y
-        miniCornerRadius = dp(14).toFloat()
+        miniCornerRadius = dp(12).toFloat()
+        view.clipToOutline = true
         view.invalidateOutline()
         miniControls.layoutParams = FrameLayout.LayoutParams(r.w, r.h, Gravity.TOP or Gravity.START)
         miniControls.translationX = r.x
@@ -1795,6 +2270,7 @@ class MainActivity : ComponentActivity() {
         pcBrowser.setBottomSpace(dp(160))
         if (lastBrowserWasPc) pcBrowser.visibility = View.VISIBLE
         if (current != null) view.visibility = View.VISIBLE
+        view.subtitleView?.visibility = View.GONE
         updateKeepScreenOn()
         miniControls.visibility = View.VISIBLE
         miniOverlay.visibility = View.VISIBLE
@@ -1806,11 +2282,12 @@ class MainActivity : ComponentActivity() {
         manualOrientation = null
         fitMode = FitMode.FIT
         pinchScale = 1f
+        aspectOverride = null
         applyFitMode(false)
         av1WarnedUri = null
         dolbyWarnedUri = null
         resetBrightnessToSystem()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        requestedOrientation = defaultUiOrientation()
         syncHdrDisplayState()
         startPcPollIfNeeded()
         if (!lastBrowserWasPc) library.refresh(hasVideoAccess(), hasAudioAccess())
@@ -1900,32 +2377,141 @@ class MainActivity : ComponentActivity() {
         val ripple = TypedValue()
         theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true)
         setBackgroundResource(ripple.resourceId)
+        setPadding(dp(7), dp(7), dp(7), dp(7))
+        scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+        setOnClickListener { action() }
+    }
+
+    private fun circleIcon(res: Int, description: String, action: () -> Unit) = ImageButton(this).apply {
+        setImageResource(res)
+        contentDescription = description
+        background = pillBg(0x66000000, 20)
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+        scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
         setOnClickListener { action() }
     }
 
     private fun addControlIcons() {
-        val cc = view.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle)
-        val bar = cc.parent as ViewGroup
-        lateinit var loop: ImageButton
-        loop = icon(R.drawable.ic_loop, "Loop") {
+        val center = view.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_center_controls)
+        if (center != null) {
+            val hiddenHolder = FrameLayout(this).apply { visibility = View.GONE }
+            while (center.childCount > 0) {
+                val child = center.getChildAt(0)
+                center.removeViewAt(0)
+                hiddenHolder.addView(child)
+            }
+            view.addView(hiddenHolder, FrameLayout.LayoutParams(0, 0))
+
+            centerPlayBtn = ImageButton(this).apply {
+                setImageResource(R.drawable.ic_pause)
+                contentDescription = "Play or pause"
+                setColorFilter(Color.WHITE)
+                val ripple = TypedValue()
+                theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true)
+                setBackgroundResource(ripple.resourceId)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
+                setOnClickListener {
+                    if (player.isPlaying) {
+                        player.pause()
+                    } else {
+                        if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                        player.play()
+                    }
+                    syncCenterButtons()
+                }
+            }
+            center.addView(centerPlayBtn)
+        }
+
+        // Replace bottom-left exo_time with Prev / Next buttons cleanly
+        val timeBox = view.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_time)
+        if (timeBox != null) {
+            for (i in 0 until timeBox.childCount) timeBox.getChildAt(i).visibility = View.GONE
+            centerPrevBtn = icon(R.drawable.ic_skip_previous, "Previous video") { playAdjacent(-1) }.apply {
+                setColorFilter(Color.WHITE)
+            }
+            centerNextBtn = icon(R.drawable.ic_skip_next, "Next video") { playAdjacent(+1) }.apply {
+                setColorFilter(Color.WHITE)
+            }
+            val navPill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = pillBg(PILL_BG, 22)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                addView(centerPrevBtn, LinearLayout.LayoutParams(dp(36), dp(36)))
+                addView(centerNextBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(2) })
+            }
+            timeBox.addView(navPill, LinearLayout.LayoutParams(-2, -2))
+        }
+        syncCenterButtons()
+
+        val ccDefault = view.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle)
+        val bar = ccDefault.parent as ViewGroup
+        // Hide Media3's default buttons & overflow so we render a single clean YouTube-style floating pill
+        for (i in 0 until bar.childCount) bar.getChildAt(i).visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_extra_controls_scroll_view)?.visibility = View.GONE
+
+        lateinit var loopBtn: ImageButton
+        loopBtn = icon(R.drawable.ic_loop, "Loop") {
             val on = player.repeatMode != Player.REPEAT_MODE_ONE
             player.repeatMode = if (on) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            loop.setColorFilter(if (on) ACCENT else Color.WHITE)
+            loopBtn.setColorFilter(if (on) ACCENT else Color.WHITE)
             showHud(if (on) "Loop on" else "Loop off")
         }
-        quality = label("--", 13f).apply {
+        val ccBtn = icon(R.drawable.ic_cc_yt, "Subtitles") { showSubtitlesDialog() }
+
+        quality = TextView(this).apply {
+            text = "--"
+            textSize = 7.5f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            contentDescription = "Quality"
-            setPadding(dp(10), 0, dp(10), 0)
-            setOnClickListener { showQuality() }
+            setPadding(dp(3), dp(0), dp(3), dp(1))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(229, 57, 53))
+                cornerRadius = dp(3).toFloat()
+            }
         }
-        var at = bar.indexOfChild(cc)
-        bar.addView(loop, at++, LinearLayout.LayoutParams(dp(48), dp(48)))
-        bar.addView(quality, at, LinearLayout.LayoutParams(-2, dp(48)))
-        // Exit fullscreen / mini player icon at bottom-right (YouTube position)
+        val settingsIcon = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_settings_yt)
+            contentDescription = "Settings"
+            val ripple = TypedValue()
+            theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true)
+            setBackgroundResource(ripple.resourceId)
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            setOnClickListener { showSettingsDialog() }
+        }
+        val settingsWrap = FrameLayout(this).apply {
+            addView(settingsIcon, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER))
+            addView(quality, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(2)
+                rightMargin = dp(1)
+            })
+        }
+
+        fitIconBtn = icon(R.drawable.ic_fit_yt, "Display / Zoom") { showDisplayDialog() }.apply {
+            setOnLongClickListener {
+                cycleFitMode()
+                true
+            }
+        }
         val exitFsBtn = icon(R.drawable.ic_exit_fullscreen, "Exit fullscreen / Mini player") { minimize() }
-        bar.addView(exitFsBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+
+        val capsule = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg(PILL_BG, 22)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            addView(loopBtn, LinearLayout.LayoutParams(dp(38), dp(38)))
+            addView(ccBtn, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(2) })
+            addView(settingsWrap, LinearLayout.LayoutParams(dp(42), dp(38)).apply { marginStart = dp(2) })
+            addView(fitIconBtn, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(2) })
+            addView(exitFsBtn, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginStart = dp(2) })
+        }
+        bar.addView(capsule, LinearLayout.LayoutParams(-2, -2))
     }
 
     // Buttons inside the floating window
@@ -1969,20 +2555,24 @@ class MainActivity : ComponentActivity() {
         if (current == null || mini) return
         setScreenLock(false)
         mini = true
+        manualOrientation = null
+        uiManualOrientation = null
+        requestedOrientation = defaultUiOrientation()
         fitMode = FitMode.FIT
         pinchScale = 1f
+        aspectOverride = null
         applyFitMode(false)
         syncHdrDisplayState()
         backToLibrary.isEnabled = false
-        screenLocked = false
-        unlockChip.removeCallbacks(hideUnlockChip)
-        unlockChip.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
-        stylePill(statsBtn, false)
         hud.visibility = View.GONE
+        setOverlayControlsVisible(false)
+        leftSeekHud.visibility = View.GONE
+        rightSeekHud.visibility = View.GONE
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
         audioCard.visibility = View.GONE
-        topBar.visibility = View.GONE
         view.hideController()
         view.useController = false
         if (current != null) view.visibility = View.VISIBLE
@@ -2050,13 +2640,14 @@ class MainActivity : ComponentActivity() {
         pcConnect.setBottomSpace(0)
         pcBack.isEnabled = false
         miniCornerRadius = 0f
+        view.clipToOutline = false
         view.invalidateOutline()
+        view.subtitleView?.visibility = View.VISIBLE
         view.scaleX = 1f
         view.scaleY = 1f
         view.translationX = 0f
         view.translationY = 0f
         view.layoutParams = FrameLayout.LayoutParams(-1, -1)
-        updateAudioOnlyUi()
     }
 
     private fun expand() {
@@ -2093,19 +2684,15 @@ class MainActivity : ComponentActivity() {
                 override fun onAnimationEnd(animation: Animator) {
                     miniAnimating = false
                     fillScreen()
-                    stopPcPoll()
+                    if (currentPcStreamBaseUrl() != null) startPcPollIfNeeded() else stopPcPoll()
                     if (current != null) view.visibility = View.VISIBLE
+                    updateAudioOnlyUi()
                     updateKeepScreenOn()
                     view.useController = true
                     enforceZOrder()
                     syncBackCallbacks()
-                    requestedOrientation = manualOrientation ?: if (isAudioOnlyItem) {
-                        ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }
+                    requestedOrientation = manualOrientation ?: autoOrientationForCurrentMedia()
                     syncHdrDisplayState()
-                    updateSubtitleLayoutForVideoScale()
                     updatePip()
                 }
             })
@@ -2115,10 +2702,11 @@ class MainActivity : ComponentActivity() {
 
     private fun prepareForPip() {
         if (current == null) return
-        setScreenLock(false)
         if (mini) wasMiniBeforePip = true
+        setScreenLock(false)
         fitMode = FitMode.FIT
         pinchScale = 1f
+        aspectOverride = null
         applyFitMode(false)
         fillScreen()
         mini = false
@@ -2127,14 +2715,14 @@ class MainActivity : ComponentActivity() {
         updateKeepScreenOn()
         view.useController = false
         view.hideController()
-        topBar.visibility = View.GONE
-        screenLocked = false
-        unlockChip.removeCallbacks(hideUnlockChip)
-        unlockChip.visibility = View.GONE
+        setOverlayControlsVisible(false)
+        leftSeekHud.visibility = View.GONE
+        rightSeekHud.visibility = View.GONE
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
-        stylePill(statsBtn, false)
         hud.visibility = View.GONE
+        unlockChip.removeCallbacks(hideUnlockChip)
+        unlockChip.visibility = View.GONE
         audioCard.visibility = View.GONE
         syncHdrDisplayState()
         view.requestLayout()
@@ -2195,12 +2783,12 @@ class MainActivity : ComponentActivity() {
             } else if (current != null) {
                 fillScreen()
                 view.visibility = View.VISIBLE
+                updateAudioOnlyUi()
                 updateKeepScreenOn()
                 view.useController = true
                 enforceZOrder()
                 syncBackCallbacks()
                 syncHdrDisplayState()
-                updateSubtitleLayoutForVideoScale()
                 updatePip()
             }
         }
@@ -2287,13 +2875,14 @@ class MainActivity : ComponentActivity() {
 
         if (current == null || !effectiveHdr) {
             hdrBtn.text = "SDR"
-            stylePill(hdrBtn, false)
-            hdrBtn.alpha = 0.4f
+            hdrBtn.setTextColor(Color.WHITE)
+            hdrBtn.alpha = 0.45f
         } else {
             hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
-            stylePill(hdrBtn, hdrModeEnabled)
+            hdrBtn.setTextColor(if (hdrModeEnabled) ACCENT else Color.WHITE)
             hdrBtn.alpha = 1f
         }
+        refreshSpecBar()
 
         (view.videoSurfaceView as? android.view.SurfaceView)?.let { sv ->
             if (sv.visibility != View.VISIBLE) sv.visibility = View.VISIBLE
@@ -2303,6 +2892,40 @@ class MainActivity : ComponentActivity() {
         if (playbackVisible && effectiveHdr && configuredCodecHdr != null && configuredCodecHdr != hdrModeEnabled) {
             reconfigureVideoForHdrMode()
         }
+    }
+
+    private fun refreshSpecBar() {
+        val vf = player.videoFormat
+        if (vf == null) {
+            specText.text = ""
+            return
+        }
+        val longSide = maxOf(vf.width, vf.height)
+        val shortSide = minOf(vf.width, vf.height)
+        val res = when {
+            longSide >= 3500 || shortSide >= 2000 -> "4K"
+            shortSide >= 1300 || (longSide >= 2400 && shortSide >= 1200) -> "QHD"
+            shortSide >= 1000 || longSide >= 1800 -> "1080p"
+            shortSide >= 680 || longSide >= 1200 -> "720p"
+            else -> "${vf.width}×${vf.height}"
+        }
+        val codecName = when (vf.sampleMimeType) {
+            MimeTypes.VIDEO_H265 -> "HEVC"
+            MimeTypes.VIDEO_H264 -> "H.264"
+            MimeTypes.VIDEO_AV1 -> "AV1"
+            MimeTypes.VIDEO_VP9 -> "VP9"
+            MimeTypes.VIDEO_DOLBY_VISION -> "Dolby Vision"
+            else -> vf.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US) ?: "?"
+        }
+        val hdrTag = streamDetectedHdr ?: "SDR"
+        val dur = player.duration
+        val bps = when {
+            vf.bitrate > 0 -> vf.bitrate.toLong()
+            stats.fileSize > 0 && dur > 0 -> (stats.fileSize * 8000L) / dur
+            else -> 0L
+        }
+        val mbps = if (bps > 0) String.format(Locale.US, "%.1f Mbps", bps / 1_000_000.0) else null
+        specText.text = listOfNotNull(res, codecName, hdrTag, mbps).joinToString(" • ")
     }
 
     private fun applyWindowHdr(enableHdr: Boolean) {
@@ -2336,7 +2959,11 @@ class MainActivity : ComponentActivity() {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
         manualOrientation = next
+        pendingSensorZone = 0
+        lastSensorZone = 0
+        suppressSensorUntilMs = SystemClock.elapsedRealtime() + 1200L
         requestedOrientation = next
+        layoutTopBarForOrientation(!currentlyLandscape)
         showHud(if (currentlyLandscape) "Portrait" else "Landscape")
     }
 
@@ -2393,6 +3020,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasAnyDecoder(mime: String): Boolean {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        return list.any { info ->
+            !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+        }
+    }
+
     private fun checkDolbyTrackSupport(tracks: androidx.media3.common.Tracks) {
         val uri = current ?: return
         if (dolbyWarnedUri == uri) return
@@ -2409,7 +3043,7 @@ class MainActivity : ComponentActivity() {
             if (g.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until g.length) {
                 val f = g.getTrackFormat(i)
-                if (f.sampleMimeType.equals("video/dolby-vision", ignoreCase = true) && !hasHwDv) {
+                if (f.sampleMimeType.equals("video/dolby-vision", ignoreCase = true) && !hasDolbyVisionDecoder) {
                     dolbyWarnedUri = uri
                     val codecs = f.codecs.orEmpty().lowercase(Locale.US)
                     if (codecs.startsWith("dvhe.05") || codecs.startsWith("dvh1.05")) {
@@ -2429,6 +3063,69 @@ class MainActivity : ComponentActivity() {
                     return
                 }
             }
+        }
+    }
+
+    private fun shouldFallbackDolbyVisionToHevc(format: Format): Boolean {
+        if (hasDolbyVisionDecoder) return false
+        if (format.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION) return false
+        val c = format.codecs?.lowercase(Locale.US).orEmpty()
+        // Profiles 4, 7, and 8 carry an HEVC/HDR10 backward-compatible base layer.
+        return c.startsWith("dvhe.04") || c.startsWith("dvhe.07") || c.startsWith("dvhe.08") ||
+            c.startsWith("dvh1.04") || c.startsWith("dvh1.07") || c.startsWith("dvh1.08") ||
+            (c.isEmpty() && format.initializationData.isNotEmpty())
+    }
+
+    private fun createExtractorsFactory(cbrFallback: Boolean): ExtractorsFactory {
+        val base = DefaultExtractorsFactory()
+            .setMatroskaExtractorFlags(0)
+            .setConstantBitrateSeekingEnabled(cbrFallback)
+        fun wrapExtractor(delegate: Extractor): Extractor = object : Extractor {
+            override fun sniff(input: ExtractorInput) = delegate.sniff(input)
+            override fun getSniffFailureDetails() = delegate.sniffFailureDetails
+            override fun getUnderlyingImplementation() = delegate.underlyingImplementation
+            override fun read(input: ExtractorInput, seekPosition: PositionHolder) = delegate.read(input, seekPosition)
+            override fun seek(position: Long, timeUs: Long) = delegate.seek(position, timeUs)
+            override fun release() = delegate.release()
+            override fun init(output: ExtractorOutput) {
+                delegate.init(object : ExtractorOutput {
+                    override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
+                    override fun endTracks() = output.endTracks()
+                    override fun track(id: Int, type: Int): TrackOutput {
+                        val upstream = output.track(id, type)
+                        if (type != C.TRACK_TYPE_VIDEO) return upstream
+                        return object : TrackOutput {
+                            override fun durationUs(durationUs: Long) = upstream.durationUs(durationUs)
+                            override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean, sampleDataPart: Int) =
+                                upstream.sampleData(input, length, allowEndOfInput, sampleDataPart)
+                            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) =
+                                upstream.sampleData(data, length, sampleDataPart)
+                            override fun sampleMetadata(
+                                timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?
+                            ) = upstream.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+                            override fun format(format: Format) {
+                                val outFormat = if (shouldFallbackDolbyVisionToHevc(format)) {
+                                    Log.i(TAG, "Dolby Vision (${format.codecs}) fallback -> video/hevc base layer")
+                                    format.buildUpon()
+                                        .setSampleMimeType(MimeTypes.VIDEO_H265)
+                                        .setCodecs(null)
+                                        .build()
+                                } else {
+                                    format
+                                }
+                                upstream.format(outFormat)
+                            }
+                        }
+                    }
+                })
+            }
+        }
+        return object : ExtractorsFactory {
+            override fun createExtractors(): Array<Extractor> =
+                base.createExtractors().map(::wrapExtractor).toTypedArray()
+
+            override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> =
+                base.createExtractors(uri, responseHeaders).map(::wrapExtractor).toTypedArray()
         }
     }
 
@@ -2453,90 +3150,84 @@ class MainActivity : ComponentActivity() {
     private fun cycleFitMode() {
         fitMode = when (fitMode) {
             FitMode.FIT -> FitMode.CROP
-            FitMode.CROP -> FitMode.ORIGINAL
+            FitMode.CROP -> FitMode.STRETCH
+            FitMode.STRETCH -> FitMode.ORIGINAL
             FitMode.ORIGINAL -> FitMode.FIT
         }
         pinchScale = 1f
         applyFitMode(true)
     }
 
+    private fun applyPostLayoutFitTransform(cf: View) {
+        if (cf.width <= 0 || cf.height <= 0) return
+        cf.pivotX = cf.width * 0.5f
+        cf.pivotY = cf.height * 0.5f
+        cf.translationX = 0f
+        cf.translationY = 0f
+        val s = when (fitMode) {
+            FitMode.FIT -> pinchScale
+            FitMode.CROP, FitMode.STRETCH -> 1f
+            FitMode.ORIGINAL -> {
+                val srcW = stats.displayWidth.takeIf { it > 0 } ?: (player.videoFormat?.width ?: 0)
+                val srcH = stats.displayHeight.takeIf { it > 0 } ?: (player.videoFormat?.height ?: 0)
+                if (srcW > 0 && srcH > 0) {
+                    val sx = (srcW * stats.pixelAspectRatio) / cf.width.toFloat()
+                    val sy = srcH.toFloat() / cf.height.toFloat()
+                    minOf(sx, sy).coerceIn(0.25f, 3.6f)
+                } else 1f
+            }
+        }
+        cf.scaleX = s
+        cf.scaleY = s
+    }
+
     private fun applyFitMode(showNotice: Boolean) {
         val cf = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame) ?: return
-        cf.pivotX = cf.width / 2f
-        cf.pivotY = cf.height / 2f
+        val arFrame = cf as? AspectRatioFrameLayout
+        val naturalAr = if (stats.displayWidth > 0 && stats.displayHeight > 0) {
+            (stats.displayWidth * stats.pixelAspectRatio) / stats.displayHeight.toFloat()
+        } else 0f
+        if (aspectOverride != null) {
+            arFrame?.setAspectRatio(aspectOverride!!)
+        } else if (naturalAr > 0f) {
+            arFrame?.setAspectRatio(naturalAr)
+        }
         when (fitMode) {
             FitMode.FIT -> {
                 view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                cf.scaleX = pinchScale
-                cf.scaleY = pinchScale
-                fitBtn.text = if (pinchScale > 1.03f) "${String.format(Locale.US, "%.1f", pinchScale)}×" else "Fit"
-                stylePill(fitBtn, pinchScale > 1.03f)
+                val zoomed = pinchScale > 1.03f
+                fitBtn.text = if (zoomed) "${String.format(Locale.US, "%.1f", pinchScale)}×" else "Fit"
+                fitBtn.setTextColor(if (zoomed || aspectOverride != null) ACCENT else Color.WHITE)
+                if (::fitIconBtn.isInitialized) {
+                    fitIconBtn.setColorFilter(if (zoomed || aspectOverride != null) ACCENT else Color.WHITE)
+                }
                 if (showNotice) showHud("Fit to display")
             }
             FitMode.CROP -> {
                 view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                cf.scaleX = 1f
-                cf.scaleY = 1f
                 fitBtn.text = "Crop"
-                stylePill(fitBtn, true)
+                fitBtn.setTextColor(ACCENT)
+                if (::fitIconBtn.isInitialized) fitIconBtn.setColorFilter(ACCENT)
                 if (showNotice) showHud("Crop (Fill display)")
+            }
+            FitMode.STRETCH -> {
+                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                fitBtn.text = "Stretch"
+                fitBtn.setTextColor(ACCENT)
+                if (::fitIconBtn.isInitialized) fitIconBtn.setColorFilter(ACCENT)
+                if (showNotice) showHud("Stretch (Full screen)")
             }
             FitMode.ORIGINAL -> {
                 view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                val vf = player.videoFormat
-                if (cf.width <= 0) {
-                    cf.post { applyFitMode(false) }
-                } else {
-                    val s = if (vf != null && vf.width > 0) {
-                        (vf.width.toFloat() / cf.width.toFloat()).coerceIn(0.25f, 3.6f)
-                    } else 1f
-                    cf.scaleX = s
-                    cf.scaleY = s
-                }
                 fitBtn.text = "1:1"
-                stylePill(fitBtn, true)
+                fitBtn.setTextColor(ACCENT)
+                if (::fitIconBtn.isInitialized) fitIconBtn.setColorFilter(ACCENT)
                 if (showNotice) showHud("Original (1:1 pixels)")
             }
         }
-        updateSubtitleLayoutForVideoScale()
-    }
-
-    private fun updateSubtitleLayoutForVideoScale() {
-        val sub = view.subtitleView ?: return
-        if (mini || isInPictureInPictureMode || isAudioOnlyItem) {
-            sub.setPadding(0, 0, 0, 0)
-            sub.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION)
-            return
-        }
-        val cf = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame) ?: return
-        val vw = view.width
-        val vh = view.height
-        if (vw <= 0 || vh <= 0 || cf.width <= 0 || cf.height <= 0) return
-
-        val sx = cf.scaleX.coerceAtLeast(0.1f)
-        val sy = cf.scaleY.coerceAtLeast(0.1f)
-        val dispW = cf.width * sx
-        val dispH = cf.height * sy
-
-        // exo_subtitles is a child of exo_content_frame, so when cf overflows the screen (Crop / Zoom > 1x),
-        // pad inward in cf's local coordinates to keep subtitles inside the visible screen area.
-        val overX = ((dispW - vw) / (2f * sx)).toInt().coerceIn(0, cf.width / 3)
-        val overY = ((dispH - vh) / (2f * sy)).toInt().coerceIn(0, cf.height / 3)
-        sub.setPadding(overX, overY, overX, overY)
-
-        // Counter-scale fractional text size because cf's transform scales SubtitleView visually by sy,
-        // keeping apparent subtitle size proportional within [0.70x, 1.35x] across 1:1 / Crop / Pinch-Zoom.
-        val vs = player.videoSize
-        val ar = if (vs.width > 0 && vs.height > 0) {
-            ((vs.width * vs.pixelWidthHeightRatio) / vs.height).coerceIn(0.25f, 4f)
-        } else {
-            (cf.width.toFloat() / cf.height.toFloat()).coerceIn(0.25f, 4f)
-        }
-        val fitH = minOf(vh.toFloat(), vw / ar).coerceAtLeast(1f)
-        val targetVisualScale = (dispH / fitH).coerceIn(0.70f, 1.35f)
-        val heightCompensation = (fitH / cf.height.toFloat()).coerceIn(0.5f, 1.6f)
-        val fractional = SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (targetVisualScale / sy) * heightCompensation
-        sub.setFractionalTextSize(fractional.coerceIn(0.025f, 0.09f))
+        cf.requestLayout()
+        applyPostLayoutFitTransform(cf)
+        cf.post { applyPostLayoutFitTransform(cf) }
     }
 
     private fun refreshQualityBadge(fallbackW: Int, fallbackH: Int) {
@@ -2554,6 +3245,7 @@ class MainActivity : ComponentActivity() {
             else -> "SD"
         }
         quality.text = badge
+        refreshSpecBar()
         Log.i(TAG, "quality badge $badge for ${w}x${h} (long=$longSide short=$shortSide)")
     }
 
@@ -2575,10 +3267,11 @@ class MainActivity : ComponentActivity() {
     private fun styleStatsTabs() {
         fun style(tv: TextView, active: Boolean) {
             tv.background = GradientDrawable().apply {
-                setColor(if (active) 0xCCFFB300.toInt() else 0x88000000.toInt())
-                cornerRadius = dp(6).toFloat()
+                setColor(if (active) 0xDD9E2BFF.toInt() else 0xAA000000.toInt())
+                if (!active) setStroke(dp(1), 0x26FFFFFF)
+                cornerRadius = dp(10).toFloat()
             }
-            tv.setTextColor(if (active) Color.BLACK else Color.WHITE)
+            tv.setTextColor(Color.WHITE)
         }
         style(statsTabMedia, statsTab == 0)
         style(statsTabDevice, statsTab == 1)
@@ -2599,11 +3292,9 @@ class MainActivity : ComponentActivity() {
             resizeStatsPanel()
             statsPanel.visibility = View.VISIBLE
             statsPanel.bringToFront()
-            stylePill(statsBtn, true)
             updateStats.run()
         } else {
             statsPanel.visibility = View.GONE
-            stylePill(statsBtn, false)
         }
     }
 
@@ -2619,9 +3310,8 @@ class MainActivity : ComponentActivity() {
         screenLocked = locked
         unlockChip.removeCallbacks(hideUnlockChip)
         if (locked) {
-            topBar.visibility = View.GONE
+            setOverlayControlsVisible(false)
             statsPanel.visibility = View.GONE
-            stylePill(statsBtn, false)
             view.hideController()
             view.useController = false
             showUnlockPrompt()
@@ -2629,8 +3319,7 @@ class MainActivity : ComponentActivity() {
             unlockChip.visibility = View.GONE
             if (current != null && !mini) {
                 view.useController = true
-                topBar.visibility = View.VISIBLE
-                topBar.bringToFront()
+                setOverlayControlsVisible(true)
                 view.showController()
             }
         }
@@ -2652,14 +3341,131 @@ class MainActivity : ComponentActivity() {
         player.setPlaybackSpeed(speed)
         val text = when (speed) {
             0.5f -> "0.5×"
+            0.75f -> "0.75×"
             1.25f -> "1.25×"
             1.5f -> "1.5×"
             2f -> "2×"
             else -> "1×"
         }
         speedBtn.text = text
-        stylePill(speedBtn, speed != 1f)
+        speedBtn.setTextColor(if (speed != 1f) ACCENT else Color.WHITE)
         if (showNotice) showHud("Speed $text")
+    }
+
+    private fun toggleAudioBoost(): Boolean {
+        return try {
+            val effect = booster ?: LoudnessEnhancer(audioSessionId).also { booster = it }
+            val on = !effect.enabled
+            effect.setTargetGain(800)
+            effect.enabled = on
+            stats.boostEnabled = on
+            stats.boostGainDb = if (on) 8f else 0f
+            boostPill.setTextColor(if (on) ACCENT else Color.WHITE)
+            on
+        } catch (_: RuntimeException) {
+            Toast.makeText(this, "Boost not supported", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+
+    private fun applySubtitleStyle() {
+        val sub = view.subtitleView ?: return
+        sub.setApplyEmbeddedStyles(subStyleIdx == 0)
+        sub.setApplyEmbeddedFontSizes(false)
+        sub.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subScale)
+        val style = when (subStyleIdx) {
+            1 -> CaptionStyleCompat(
+                Color.WHITE,
+                0xB8000000.toInt(),
+                Color.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_NONE,
+                Color.BLACK,
+                null
+            )
+            2 -> CaptionStyleCompat(
+                Color.rgb(255, 224, 96),
+                Color.TRANSPARENT,
+                Color.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                0xCC000000.toInt(),
+                null
+            )
+            else -> CaptionStyleCompat(
+                Color.WHITE,
+                Color.TRANSPARENT,
+                Color.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                0xE0000000.toInt(),
+                null
+            )
+        }
+        sub.setStyle(style)
+    }
+
+    private fun stopPlaybackOnPcDisconnect(disconnectedUrl: String, toastMsg: String, stayInConnectUi: Boolean) {
+        val wasPlayingTarget = isCurrentMediaFromPc(disconnectedUrl)
+        if (wasPlayingTarget) {
+            lastBrowserWasPc = false
+            if (stayInConnectUi) {
+                current = null
+                lastMediaSource = null
+                mini = false
+                miniAnimating = false
+                wasMiniBeforePip = false
+                audioOnly = false
+                manualOrientation = null
+                applyWindowHdr(false)
+                resetBrightnessToSystem()
+                miniProgress.removeCallbacks(tickMiniProgress)
+                view.useController = false
+                view.hideController()
+                view.visibility = View.GONE
+                miniControls.visibility = View.GONE
+                audioCard.visibility = View.GONE
+                statsPanel.removeCallbacks(updateStats)
+                statsPanel.visibility = View.GONE
+                hud.removeCallbacks(hideHud)
+                hud.visibility = View.GONE
+                setOverlayControlsVisible(false)
+                leftSeekHud.visibility = View.GONE
+                rightSeekHud.visibility = View.GONE
+                unlockChip.removeCallbacks(hideUnlockChip)
+                unlockChip.visibility = View.GONE
+                player.stop()
+                player.clearMediaItems()
+                if (PlaybackService.player === player) {
+                    PlaybackService.shutdown()
+                    stopService(Intent(this, PlaybackService::class.java))
+                }
+                backToLibrary.isEnabled = false
+                requestedOrientation = defaultUiOrientation()
+                updateKeepScreenOn()
+                updatePip()
+            } else {
+                showLibrary()
+            }
+        }
+        if (stayInConnectUi) {
+            val anyLeft = pcClient.savedConnectedPcs().isNotEmpty()
+            pcConnected = anyLeft
+            pcAuthenticated = anyLeft
+            if (!anyLeft) {
+                pcHostName = ""
+                library.setPcConnected(false)
+            }
+            pcBrowser.resetBrowserState()
+            pcBrowser.visibility = View.GONE
+            pcConnect.visibility = View.VISIBLE
+            pcConnect.setBottomSpace(0)
+            pcConnect.syncSessionUi()
+            enforceZOrder()
+            syncBackCallbacks()
+            if (wasPlayingTarget) {
+                Toast.makeText(this, "$toastMsg — playback stopped", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            handlePcSessionEnded(if (wasPlayingTarget) "$toastMsg — playback stopped" else toastMsg)
+        }
     }
 
     private fun handlePcSessionEnded(toastMsg: String) {
@@ -2670,6 +3476,7 @@ class MainActivity : ComponentActivity() {
         library.setPcConnected(false)
         pcBrowser.resetBrowserState()
         pcBrowser.visibility = View.GONE
+        requestedOrientation = defaultUiOrientation()
         syncBackCallbacks()
         if (current == null || mini) {
             library.refresh(hasVideoAccess(), hasAudioAccess())
@@ -2677,123 +3484,27 @@ class MainActivity : ComponentActivity() {
         Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
-    private fun showPcBrowserUi(resetToRoot: Boolean = false) {
+    private fun showPcBrowserUi(resetToRoot: Boolean = false, refreshAfterReconnect: Boolean = false, host: String = pcHostName) {
         lastBrowserWasPc = true
         pcConnect.visibility = View.GONE
         pcBrowser.visibility = View.VISIBLE
         pcBrowser.alpha = 1f
         pcBrowser.setBottomSpace(if (mini) dp(160) else 0)
+        if (current == null || mini) requestedOrientation = defaultUiOrientation()
         enforceZOrder()
         syncBackCallbacks()
         // Preserve the user's currently open PC folder instead of forcing back to root/original folder
-        if (resetToRoot || !pcBrowser.hasActiveStateFor(pcClient.baseUrl)) {
+        if (resetToRoot || !pcBrowser.hasActiveStateFor(pcClient.baseUrl, host)) {
             pcBrowser.openRoot()
+        } else if (refreshAfterReconnect) {
+            pcBrowser.reloadOnReconnect()
         }
     }
 
     private fun openPcBrowser() {
-        if (pcConnected && pcAuthenticated) {
-            showPcBrowserUi(resetToRoot = false)
-            return
-        }
-        Toast.makeText(this, "Connecting to PC…", Toast.LENGTH_SHORT).show()
-        thread {
-            var targetUrl = pcClient.baseUrl
-            var quick = pcClient.pingUrl(targetUrl, 700)
-            if (!quick.ok && targetUrl != PcBridgeClient.DEFAULT_URL) {
-                val usb = pcClient.pingUrl(PcBridgeClient.DEFAULT_URL, 500)
-                if (usb.ok) {
-                    targetUrl = PcBridgeClient.DEFAULT_URL
-                    pcClient.baseUrl = targetUrl
-                    quick = usb
-                }
-            }
-            var discovered = emptyList<DiscoveredPc>()
-            if (!quick.ok && !quick.blockedByPc) {
-                discovered = pcClient.discoverLanLaptops(1200)
-                if (discovered.size == 1) {
-                    val only = discovered[0]
-                    val lanPing = pcClient.pingUrl(only.url, 800)
-                    if (lanPing.ok) {
-                        targetUrl = only.url
-                        pcClient.baseUrl = targetUrl
-                        quick = lanPing
-                    }
-                }
-            }
-            runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
-                pcConnected = quick.ok
-                pcAuthenticated = !quick.pairRequired || quick.authenticated
-                pcHostName = quick.host
-                library.setPcConnected(quick.ok, quick.host)
-                when {
-                    quick.blockedByPc -> {
-                        Toast.makeText(this, "This phone is blocked by PC", Toast.LENGTH_LONG).show()
-                        showPcConnectUi(discovered)
-                    }
-                    quick.ok && pcAuthenticated -> showPcBrowserUi(resetToRoot = false)
-                    quick.ok -> promptPairingCode(quick.host.ifEmpty { "PC" })
-                    else -> {
-                        Toast.makeText(
-                            this,
-                            "PC app is not running — open AnyVideo PC Bridge on your PC",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        showPcConnectUi(discovered)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun promptPairingCode(host: String) {
-        val codeInput = android.widget.EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
-            hint = "6-digit code"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(12), dp(24), 0)
-            addView(codeInput)
-        }
-        val pairDlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Pair with $host")
-            .setMessage("Enter the 6-digit pairing code shown by AnyVideo PC Bridge on $host:")
-            .setView(box)
-            .setPositiveButton("Pair", null)
-            .setNegativeButton("Cancel", null)
-            .create()
-        pairDlg.setOnShowListener {
-            pairDlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val entered = codeInput.text.toString().trim()
-                if (entered.isEmpty()) {
-                    Toast.makeText(this, "Enter the 6-digit code", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                thread {
-                    val (ok, msg) = pcClient.pair(entered)
-                    runOnUiThread {
-                        if (isDestroyed) return@runOnUiThread
-                        if (ok) {
-                            pcAuthenticated = true
-                            pcConnected = true
-                            pcHostName = msg
-                            library.setPcConnected(true, msg)
-                            if (pairDlg.isShowing) pairDlg.dismiss()
-                            showPcBrowserUi()
-                        } else {
-                            Toast.makeText(this, "$msg — try again", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            }
-        }
-        pairDlg.show()
+        // Always open the Connect page first so the user picks USB / Same Wi-Fi / Different Wi-Fi
+        // and enters the pairing code on-page without auto-connecting or popup dialogs.
+        showPcConnectUi()
     }
 
     private fun showPcConnectUi(preScanned: List<DiscoveredPc> = emptyList()) {
@@ -2801,9 +3512,548 @@ class MainActivity : ComponentActivity() {
         pcConnect.visibility = View.VISIBLE
         pcConnect.alpha = 1f
         pcConnect.setBottomSpace(if (mini) dp(160) else 0)
+        if (current == null || mini) requestedOrientation = defaultUiOrientation()
         enforceZOrder()
         syncBackCallbacks()
         pcConnect.showAndScan(preScanned)
+    }
+
+    private fun showFlatMenu(title: String, items: List<Pair<String, Boolean>>, onSelect: (Int) -> Unit) {
+        lateinit var dlg: android.app.AlertDialog
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(sheetBgColor())
+                setStroke(dp(1), 0x44CE7EFF)
+                cornerRadius = dp(20).toFloat()
+            }
+            clipToOutline = true
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(12), dp(10))
+            addView(
+                label(title, 16f).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD },
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            addView(
+                icon(R.drawable.ic_close, "Close") { dlg.dismiss() },
+                LinearLayout.LayoutParams(dp(34), dp(34))
+            )
+        }
+        rootBox.addView(header, LinearLayout.LayoutParams(-1, -2))
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(10), dp(12))
+        }
+        items.forEachIndexed { idx, (text, active) ->
+            val row = label(if (active) "✓  $text" else text, 14.5f).apply {
+                setTextColor(if (active) ACCENT else Color.WHITE)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = if (active) {
+                    GradientDrawable().apply {
+                        setColor(0x2C9E2BFF)
+                        setStroke(dp(1), 0x55CE7EFF)
+                        cornerRadius = dp(12).toFloat()
+                    }
+                } else {
+                    val ripple = TypedValue()
+                    theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+                    getDrawable(ripple.resourceId)
+                }
+                setOnClickListener {
+                    dlg.dismiss()
+                    onSelect(idx)
+                }
+            }
+            listBox.addView(row, LinearLayout.LayoutParams(-1, -2))
+        }
+        val scroll = ScrollView(this).apply { addView(listBox, FrameLayout.LayoutParams(-1, -2)) }
+        rootBox.addView(scroll, LinearLayout.LayoutParams(-1, -2))
+        dlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setView(rootBox)
+            .setOnDismissListener { goFullscreen() }
+            .create()
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.show()
+    }
+
+    private fun trackLabel(f: Format, fallbackPrefix: String, index: Int): String {
+        val lang = f.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(Locale.US)
+        val lbl = f.label?.takeIf { it.isNotBlank() }
+        val rawMime = if (f.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES) f.codecs else f.sampleMimeType
+        val codec = when (rawMime) {
+            MimeTypes.APPLICATION_SUBRIP -> "SRT"
+            MimeTypes.TEXT_SSA -> "ASS"
+            MimeTypes.TEXT_VTT -> "VTT"
+            MimeTypes.APPLICATION_PGS -> "PGS"
+            MimeTypes.AUDIO_TRUEHD -> "TRUEHD"
+            MimeTypes.AUDIO_E_AC3_JOC -> "DD+ ATMOS"
+            MimeTypes.AUDIO_E_AC3 -> "DD+"
+            MimeTypes.AUDIO_AC3 -> "AC3"
+            MimeTypes.AUDIO_DTS -> "DTS"
+            MimeTypes.AUDIO_DTS_HD -> "DTS-HD"
+            else -> rawMime?.substringAfter('/')?.uppercase(Locale.US)
+        }
+        val ch = if (f.channelCount > 0) "${f.channelCount}CH" else null
+        val name = listOfNotNull(lang, lbl).distinct().joinToString(" ").ifEmpty { "$fallbackPrefix #$index" }
+        return listOfNotNull(name, codec, ch).joinToString(" • ")
+    }
+
+    private fun createSheetDialog(title: String, buildBody: (LinearLayout, android.app.AlertDialog) -> Unit) {
+        lateinit var dlg: android.app.AlertDialog
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(sheetBgColor())
+                setStroke(dp(1), 0x44CE7EFF)
+                cornerRadius = dp(18).toFloat()
+            }
+            clipToOutline = true
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(12), dp(10), dp(8))
+            addView(
+                label(title, 15.5f).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD },
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            addView(icon(R.drawable.ic_close, "Close") { dlg.dismiss() }, LinearLayout.LayoutParams(dp(34), dp(34)))
+        }
+        rootBox.addView(header, LinearLayout.LayoutParams(-1, -2))
+        val bodyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(12), dp(14))
+        }
+        val scroll = ScrollView(this).apply { addView(bodyBox, FrameLayout.LayoutParams(-1, -2)) }
+        rootBox.addView(scroll, LinearLayout.LayoutParams(-1, -2))
+        dlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setView(rootBox)
+            .setOnDismissListener { goFullscreen() }
+            .create()
+        buildBody(bodyBox, dlg)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.show()
+    }
+
+    private fun sheetSectionLabel(text: String) = label(text, 11f).apply {
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        setTextColor(0x78FFFFFF.toInt())
+        letterSpacing = 0.08f
+        setPadding(dp(12), dp(10), dp(12), dp(4))
+    }
+
+    private fun sheetChoiceRow(
+        title: String,
+        tag: String = "",
+        active: Boolean = false,
+        onClick: () -> Unit
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(14), dp(11), dp(14), dp(11))
+        background = if (active) {
+            GradientDrawable().apply {
+                setColor(0x2E9E2BFF)
+                setStroke(dp(1), 0x55CE7EFF)
+                cornerRadius = dp(12).toFloat()
+            }
+        } else {
+            val ripple = TypedValue()
+            theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+            getDrawable(ripple.resourceId)
+        }
+        addView(
+            label(title, 14.5f).apply {
+                setTextColor(if (active) ACCENT else Color.WHITE)
+                typeface = if (active) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+            },
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        if (tag.isNotEmpty()) {
+            addView(label(tag, 11f).apply {
+                setTextColor(if (active) ACCENT else 0x80FFFFFF.toInt())
+                setPadding(dp(8), 0, if (active) dp(6) else 0, 0)
+            })
+        }
+        if (active) {
+            addView(label("✓", 14.5f).apply {
+                setTextColor(ACCENT)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+            })
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun segmentedBar(
+        options: List<Pair<String, Boolean>>,
+        onPick: (Int) -> Unit
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        background = GradientDrawable().apply {
+            setColor(0x16FFFFFF)
+            setStroke(dp(1), 0x1EFFFFFF)
+            cornerRadius = dp(12).toFloat()
+        }
+        setPadding(dp(3), dp(3), dp(3), dp(3))
+        options.forEachIndexed { idx, (labelText, selected) ->
+            val seg = label(labelText, 11.5f).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                isSingleLine = true
+                typeface = if (selected) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+                setTextColor(if (selected) Color.WHITE else 0xB8FFFFFF.toInt())
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                background = if (selected) {
+                    GradientDrawable().apply {
+                        setColor(0xFF9E2BFF.toInt())
+                        setStroke(dp(1), 0xFFCE7EFF.toInt())
+                        cornerRadius = dp(9).toFloat()
+                    }
+                } else null
+                setOnClickListener { onPick(idx) }
+            }
+            addView(seg, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+    }
+
+    private fun showDisplayDialog() {
+        createSheetDialog("Display & Zoom") { body, dlg ->
+            body.addView(sheetSectionLabel("DISPLAY"))
+            val displayModes = listOf(
+                ("Fit" to FitMode.FIT),
+                ("Crop" to FitMode.CROP),
+                ("Stretch" to FitMode.STRETCH),
+                ("1:1" to FitMode.ORIGINAL)
+            )
+            body.addView(segmentedBar(displayModes.map { (name, mode) -> name to (fitMode == mode) }) { idx ->
+                fitMode = displayModes[idx].second
+                pinchScale = 1f
+                applyFitMode(true)
+                dlg.dismiss()
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+            body.addView(sheetSectionLabel("ASPECT RATIO"))
+            val ratios = listOf(
+                "Auto" to null,
+                "4:3" to (4f / 3f),
+                "16:9" to (16f / 9f),
+                "16:10" to (16f / 10f),
+                "21:9" to (21f / 9f),
+                "5:4" to (5f / 4f)
+            )
+            val currentAr = aspectOverride
+            body.addView(segmentedBar(ratios.map { (name, ar) ->
+                val sel = (ar == null && currentAr == null) ||
+                    (ar != null && currentAr != null && abs(ar - currentAr) < 0.02f)
+                name to sel
+            }) { idx ->
+                aspectOverride = ratios[idx].second
+                applyFitMode(false)
+                showHud("Aspect: ${ratios[idx].first}")
+                dlg.dismiss()
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        }
+    }
+
+    private fun trackCode(f: Format): String {
+        val lang = f.language?.takeIf { it.isNotBlank() && it != "und" }?.uppercase(Locale.US)
+        return lang ?: ""
+    }
+
+    private fun showSubtitlesDialog() {
+        val choices = player.currentTracks.groups
+            .filter { it.type == C.TRACK_TYPE_TEXT }
+            .flatMap { g -> (0 until g.length).map { g to it } }
+        val textDisabled = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val anySelected = !textDisabled && choices.any { (g, i) -> g.isTrackSelected(i) }
+        createSheetDialog("Subtitles") { body, dlg ->
+            body.addView(sheetChoiceRow("Off", active = !anySelected) {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .build()
+                dlg.dismiss()
+            })
+            choices.forEachIndexed { idx, (group, i) ->
+                val fmt = group.getTrackFormat(i)
+                val active = !textDisabled && group.isTrackSelected(i)
+                body.addView(sheetChoiceRow(trackLabel(fmt, "Subtitle", idx + 1), trackCode(fmt), active) {
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
+                        .build()
+                    dlg.dismiss()
+                })
+            }
+            body.addView(View(this).apply { setBackgroundColor(0x1EFFFFFF) }, LinearLayout.LayoutParams(-1, dp(1)).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(2)
+            })
+            body.addView(sheetSectionLabel("APPEARANCE"))
+            val sizeLabel = when {
+                subScale < 0.92f -> "Small"
+                subScale > 1.35f -> "XL"
+                subScale > 1.12f -> "Large"
+                else -> "Default"
+            }
+            val styleName = listOf("Clean", "Dark Box", "Yellow").getOrElse(subStyleIdx) { "Clean" }
+            body.addView(sheetChoiceRow("Customize style", "$sizeLabel • $styleName") {
+                dlg.dismiss()
+                showSubtitleStyleDialog()
+            })
+        }
+    }
+
+    private fun showSubtitleStyleDialog() {
+        createSheetDialog("Subtitle Style") { body, dlg ->
+            body.addView(sheetSectionLabel("SIZE"))
+            val sizes = listOf("Small" to 0.85f, "Default" to 1.0f, "Large" to 1.25f, "XL" to 1.45f)
+            body.addView(segmentedBar(sizes.map { (name, s) -> name to (abs(subScale - s) < 0.05f) }) { idx ->
+                subScale = sizes[idx].second
+                uiPrefs.edit().putFloat("sub_scale", subScale).apply()
+                applySubtitleStyle()
+                dlg.dismiss()
+                showSubtitleStyleDialog()
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+            body.addView(sheetSectionLabel("STYLE"))
+            val styles = listOf("Clean", "Dark Box", "Yellow")
+            body.addView(segmentedBar(styles.mapIndexed { idx, name -> name to (subStyleIdx == idx) }) { idx ->
+                subStyleIdx = idx
+                uiPrefs.edit().putInt("sub_style", subStyleIdx).apply()
+                applySubtitleStyle()
+                dlg.dismiss()
+                showSubtitleStyleDialog()
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        }
+    }
+
+    private fun showAudioTracksDialog() {
+        val choices = player.currentTracks.groups
+            .filter { it.type == C.TRACK_TYPE_AUDIO }
+            .flatMap { g -> (0 until g.length).map { g to it } }
+        createSheetDialog("Audio Track") { body, dlg ->
+            if (choices.isEmpty()) {
+                body.addView(label("No audio tracks", 13.5f).apply {
+                    alpha = 0.65f
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                })
+            } else {
+                choices.forEachIndexed { idx, (group, i) ->
+                    val fmt = group.getTrackFormat(i)
+                    val active = group.isTrackSelected(i)
+                    body.addView(sheetChoiceRow(trackLabel(fmt, "Audio", idx + 1), trackCode(fmt), active) {
+                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
+                            .build()
+                        dlg.dismiss()
+                    })
+                }
+            }
+        }
+    }
+
+    private fun showSpeedDialog() {
+        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        val cur = playbackSpeed
+        val items = speeds.map { s -> "${s}×" to (abs(cur - s) < 0.01f) }
+        showFlatMenu("Playback Speed", items) { which ->
+            setSpeed(speeds[which], showNotice = true)
+        }
+    }
+
+    private fun setOverlayControlsVisible(visible: Boolean) {
+        topBar.animate().cancel()
+        topBar.alpha = 1f
+        if (visible) {
+            topBar.visibility = View.VISIBLE
+            timeBarRow.visibility = View.VISIBLE
+            topBar.bringToFront()
+            timeBarRow.bringToFront()
+            if (!isAudioOnlyItem) {
+                sideLockBtn.visibility = View.VISIBLE
+                sideLockBtn.bringToFront()
+            } else {
+                sideLockBtn.visibility = View.GONE
+            }
+            timeBarRow.removeCallbacks(tickTimeRow)
+            tickTimeRow.run()
+        } else {
+            topBar.visibility = View.GONE
+            sideLockBtn.visibility = View.GONE
+            timeBarRow.visibility = View.GONE
+            timeBarRow.removeCallbacks(tickTimeRow)
+        }
+    }
+
+    private fun refreshTimestamps() {
+        if (!::timeStartText.isInitialized) return
+        val dur = player.duration
+        val pos = (scrubbingPosMs ?: player.currentPosition).coerceAtLeast(0L)
+        val hasDur = dur > 0L
+        val rem = if (hasDur) (dur - pos).coerceAtLeast(0L) else 0L
+        timeStartText.text = if (leftRemaining && hasDur) {
+            "-${android.text.format.DateUtils.formatElapsedTime(rem / 1000L)}"
+        } else {
+            android.text.format.DateUtils.formatElapsedTime(pos / 1000L)
+        }
+        timeEndText.text = when {
+            !hasDur -> "--:--"
+            rightRemaining -> "-${android.text.format.DateUtils.formatElapsedTime(rem / 1000L)}"
+            else -> android.text.format.DateUtils.formatElapsedTime(dur / 1000L)
+        }
+    }
+
+    private fun layoutTopBarForOrientation(isPortrait: Boolean) {
+        if (!::topPillsRow.isInitialized || !::topMoreBtn.isInitialized) return
+        topPillsRow.visibility = if (isPortrait) View.GONE else View.VISIBLE
+        topMoreBtn.visibility = if (isPortrait) View.VISIBLE else View.GONE
+        ViewCompat.requestApplyInsets(topBar)
+    }
+
+    private fun syncCenterButtons() {
+        if (!::centerPlayBtn.isInitialized) return
+        centerPlayBtn.setImageResource(if (player.isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+        val hasPrev = currentPlaylistIndex > 0
+        val hasNext = currentPlaylistIndex in 0 until (currentPlaylist.size - 1)
+        centerPrevBtn.isEnabled = hasPrev
+        centerPrevBtn.alpha = if (hasPrev) 1f else 0.32f
+        centerNextBtn.isEnabled = hasNext
+        centerNextBtn.alpha = if (hasNext) 1f else 0.32f
+    }
+
+    private fun playAdjacent(delta: Int) {
+        val target = currentPlaylistIndex + delta
+        if (target !in currentPlaylist.indices) {
+            showHud(if (delta < 0) "First item in folder" else "Last item in folder")
+            return
+        }
+        currentPlaylistIndex = target
+        val item = currentPlaylist[target]
+        play(item.uri, remoteName = item.name, remoteSize = item.size, keepQueue = true)
+    }
+
+    private fun playQueue(queue: List<PlaylistEntry>, index: Int) {
+        if (queue.isEmpty() || index !in queue.indices) return
+        currentPlaylist = queue
+        currentPlaylistIndex = index
+        val item = queue[index]
+        play(item.uri, remoteName = item.name, remoteSize = item.size, keepQueue = true)
+    }
+
+    private fun showTopBarOverflowDialog() {
+        createSheetDialog("Controls") { body, dlg ->
+            body.addView(sheetChoiceRow("Display / Zoom", fitBtn.text.toString()) {
+                dlg.dismiss()
+                showDisplayDialog()
+            })
+            if (hdrAvailable) {
+                body.addView(sheetChoiceRow("HDR / SDR Tone Map", hdrBtn.text.toString(), active = hdrModeEnabled) {
+                    toggleHdrMode()
+                    dlg.dismiss()
+                })
+            }
+            body.addView(sheetChoiceRow("Playback Speed", speedBtn.text.toString(), active = playbackSpeed != 1f) {
+                dlg.dismiss()
+                showSpeedDialog()
+            })
+            body.addView(sheetChoiceRow(
+                "Stats Overlay",
+                if (statsPanel.visibility == View.VISIBLE) "ON" else "OFF",
+                active = statsPanel.visibility == View.VISIBLE
+            ) {
+                toggleStats()
+                dlg.dismiss()
+            })
+            body.addView(sheetChoiceRow(
+                "Audio Boost",
+                if (booster?.enabled == true) "ON (+8 dB)" else "OFF",
+                active = booster?.enabled == true
+            ) {
+                val on = toggleAudioBoost()
+                showHud(if (on) "Boost ON" else "Boost OFF")
+                dlg.dismiss()
+            })
+            if (currentPlaylist.size > 1) {
+                body.addView(sheetChoiceRow(
+                    "Folder Queue",
+                    "${currentPlaylistIndex + 1} / ${currentPlaylist.size}"
+                ) {
+                    dlg.dismiss()
+                    showPlaylistDialog()
+                })
+            }
+        }
+    }
+
+    private fun showPlaylistDialog() {
+        if (currentPlaylist.isEmpty()) return
+        createSheetDialog("Folder Queue (${currentPlaylist.size})") { body, dlg ->
+            currentPlaylist.forEachIndexed { idx, item ->
+                val active = idx == currentPlaylistIndex
+                body.addView(sheetChoiceRow("${idx + 1}. ${item.name}", "", active) {
+                    dlg.dismiss()
+                    playQueue(currentPlaylist, idx)
+                })
+            }
+        }
+    }
+
+    private fun showSettingsDialog() {
+        val qText = quality.text.toString().takeIf { it != "--" }
+            ?: player.videoFormat?.let { "${it.width}×${it.height}" }
+            ?: "--"
+        createSheetDialog("Settings") { body, dlg ->
+            body.addView(sheetChoiceRow("Audio Track") {
+                dlg.dismiss()
+                showAudioTracksDialog()
+            })
+            body.addView(sheetChoiceRow("Subtitles") {
+                dlg.dismiss()
+                showSubtitlesDialog()
+            })
+            body.addView(sheetChoiceRow("Display / Zoom", fitBtn.text.toString()) {
+                dlg.dismiss()
+                showDisplayDialog()
+            })
+            body.addView(sheetChoiceRow("Playback Speed", speedBtn.text.toString(), active = playbackSpeed != 1f) {
+                dlg.dismiss()
+                showSpeedDialog()
+            })
+            body.addView(sheetChoiceRow("Double-tap seek", "${seekStepSec}s") {
+                seekStepSec = if (seekStepSec == 10) 5 else 10
+                uiPrefs.edit().putInt("seek_step_sec", seekStepSec).apply()
+                showHud("Double-tap seek: ${seekStepSec}s")
+                dlg.dismiss()
+                showSettingsDialog()
+            })
+            body.addView(sheetChoiceRow(
+                "True Black (OLED)",
+                if (trueBlackOled) "ON (#000000)" else "OFF",
+                active = trueBlackOled
+            ) {
+                applyTrueBlackTheme(!trueBlackOled)
+                showHud(if (trueBlackOled) "True Black OLED ON" else "True Black OLED OFF")
+                dlg.dismiss()
+                showSettingsDialog()
+            })
+            body.addView(sheetChoiceRow("Video Quality", qText) {
+                dlg.dismiss()
+                showQuality()
+            })
+            if (currentPlaylist.size > 1) {
+                body.addView(sheetChoiceRow(
+                    "Folder Queue",
+                    "${currentPlaylistIndex + 1} / ${currentPlaylist.size}"
+                ) {
+                    dlg.dismiss()
+                    showPlaylistDialog()
+                })
+            }
+        }
     }
 
     // Lists the video tracks that are really inside the file
@@ -2812,40 +4062,46 @@ class MainActivity : ComponentActivity() {
             .filter { it.type == C.TRACK_TYPE_VIDEO }
             .flatMap { group -> (0 until group.length).map { group to it } }
         if (choices.isEmpty()) return
-        val names = choices.map { (group, i) ->
+        val items = choices.map { (group, i) ->
             val f = group.getTrackFormat(i)
-            "${f.width}×${f.height}" + if (group.isTrackSelected(i)) "  (playing)" else ""
-        }.toMutableList()
-        if (names.size == 1) names[0] = names[0] + " - the only quality in this file"
-        android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Quality")
-            .setItems(names.toTypedArray()) { _, which ->
-                val (group, i) = choices[which]
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                    .build()
-            }
-            .setOnDismissListener { goFullscreen() }
-            .show()
+            val suffix = if (choices.size == 1) " • ONLY TRACK" else ""
+            "${f.width}×${f.height}$suffix" to group.isTrackSelected(i)
+        }
+        showFlatMenu("Quality", items) { which ->
+            val (group, i) = choices[which]
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
+                .build()
+        }
     }
 
     private fun openPicker() = picker.launch(arrayOf("video/*", "audio/*", "application/octet-stream"))
 
-    private fun play(uri: Uri) = play(uri, remoteName = null, remoteSize = -1L)
+    private fun play(uri: Uri) = play(uri, remoteName = null, remoteSize = -1L, keepQueue = false)
 
-    private fun play(uri: Uri, remoteName: String?, remoteSize: Long) {
+    private fun play(uri: Uri, remoteName: String?, remoteSize: Long, keepQueue: Boolean = false) {
         current = uri
+        val displayTitle = remoteName ?: nameOf(uri)
+        if (!keepQueue) {
+            currentPlaylist = listOf(PlaylistEntry(uri, displayTitle, remoteSize))
+            currentPlaylistIndex = 0
+        }
+        syncCenterButtons()
         val isRemote = uri.scheme == "http" || uri.scheme == "https"
         if (!isRemote) lastBrowserWasPc = false
         manualOrientation = null
+        uiManualOrientation = null
+        orientationAppliedForTracks = false
+        orientationAppliedForVideo = false
+        videoIsPortrait = false
         fitMode = FitMode.FIT
         pinchScale = 1f
+        aspectOverride = null
         applyFitMode(false)
         av1WarnedUri = null
         dolbyWarnedUri = null
         resetBrightnessToSystem()
         audioOnly = false
-        showVideo(true)
         mini = false
         fillScreen()
         pcBrowser.visibility = View.GONE
@@ -2855,7 +4111,9 @@ class MainActivity : ComponentActivity() {
         pcConnect.alpha = 1f
         pcConnect.setBottomSpace(0)
         pcBack.isEnabled = false
-        stopPcPoll()
+        pcPollConsecutiveFailures = 0
+        suppressSensorUntilMs = SystemClock.elapsedRealtime() + 900L
+        if (isRemote || hasActivePcState()) startPcPollIfNeeded() else stopPcPoll()
         if (current != null) view.visibility = View.VISIBLE
         updateKeepScreenOn()
         view.useController = true
@@ -2874,16 +4132,16 @@ class MainActivity : ComponentActivity() {
         setSpeed(1f, showNotice = false)
         applyWindowHdr(false)
         hdrBtn.text = "SDR"
-        stylePill(hdrBtn, false)
-        hdrBtn.alpha = 0.4f
+        hdrBtn.setTextColor(Color.WHITE)
+        hdrBtn.alpha = 0.45f
         stats.bitstreamHdr = null
         stats.windowHdrMode = false
-        val displayTitle = remoteName ?: nameOf(uri)
         titleText.text = displayTitle
-        orientationAppliedForTracks = false
         isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
         audioCardMeta.text = "♫  Audio"
+        showVideo(!isAudioOnlyItem)
         updateAudioOnlyUi()
+        applySubtitleStyle()
         syncHdrDisplayState()
         val srcLabel = when {
             isRemote && uri.host == "127.0.0.1" -> "PC USB Bridge (${pcHostName.ifEmpty { "USB" }})"
@@ -2894,7 +4152,7 @@ class MainActivity : ComponentActivity() {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .build()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        requestedOrientation = defaultUiOrientation()
         player.stop()
         if (isRemote) {
             thread {
@@ -2904,34 +4162,24 @@ class MainActivity : ComponentActivity() {
                     Log.i(TAG, "remote seek analysis patches=${analysis.patches.size} hasCues=${analysis.hasCues}")
                     val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
                         .setConnectTimeoutMs(8_000)
-                        .setReadTimeoutMs(30_000)
+                        .setReadTimeoutMs(45_000)
                         .setAllowCrossProtocolRedirects(true)
                     val factory: DataSource.Factory = DataSource.Factory {
                         val isUsbLoopback = uri.host == "127.0.0.1"
                         val chunked = ChunkedHttpDataSource(
                             httpFactory.createDataSource(),
-                            initialChunkBytes = if (isUsbLoopback) 256L * 1024L else 512L * 1024L,
-                            streamChunkBytes = if (isUsbLoopback) 2L * 1024L * 1024L else 16L * 1024L * 1024L
+                            initialChunkBytes = 1L * 1024L * 1024L,
+                            streamChunkBytes = if (isUsbLoopback) 16L * 1024L * 1024L else 32L * 1024L * 1024L
                         )
                         if (analysis.patches.isNotEmpty()) PatchedDataSource(chunked, analysis.patches) else chunked
                     }
-                    val extractors = DefaultExtractorsFactory()
-                        .setMatroskaExtractorFlags(0)
-                        .setConstantBitrateSeekingEnabled(!analysis.hasCues)
+                    val extractors = createExtractorsFactory(!analysis.hasCues)
                     val mediaSource = ProgressiveMediaSource.Factory(factory, extractors).createMediaSource(
                         MediaItem.Builder().setUri(uri)
                             .setMediaMetadata(MediaMetadata.Builder().setTitle(displayTitle).build())
                             .build()
                     )
-                    lastMediaSource = mediaSource
-                    player.setMediaSource(mediaSource)
-                    player.prepare()
-                    player.play()
-                    topBar.animate().cancel()
-                    topBar.alpha = 1f
-                    topBar.visibility = View.VISIBLE
-                    topBar.bringToFront()
-                    view.showController()
+                    startPreparedMediaSource(mediaSource)
                 }
             }
             return
@@ -2960,24 +4208,25 @@ class MainActivity : ComponentActivity() {
                 }
                 // Media3 MatroskaExtractor uses Cues by default when flags=0 (never set FLAG_DISABLE_SEEK_FOR_CUES).
                 // Only enable CBR seeking fallback on unindexed non-MKV streams.
-                val extractors = DefaultExtractorsFactory()
-                    .setMatroskaExtractorFlags(0)
-                    .setConstantBitrateSeekingEnabled(cbrFallback)
+                val extractors = createExtractorsFactory(cbrFallback)
                 val mediaSource = ProgressiveMediaSource.Factory(factory, extractors).createMediaSource(
                     MediaItem.Builder().setUri(targetUri)
                         .setMediaMetadata(MediaMetadata.Builder().setTitle(titleText.text).build())
                         .build()
                 )
-                lastMediaSource = mediaSource
-                player.setMediaSource(mediaSource)
-                player.prepare()
-                player.play()
-                topBar.animate().cancel()
-                topBar.alpha = 1f
-                topBar.visibility = View.VISIBLE
-                topBar.bringToFront()
-                view.showController()
+                startPreparedMediaSource(mediaSource)
             }
+        }
+    }
+
+    private fun startPreparedMediaSource(mediaSource: MediaSource) {
+        lastMediaSource = mediaSource
+        player.setMediaSource(mediaSource)
+        player.prepare()
+        player.play()
+        if (!mini && !screenLocked) {
+            setOverlayControlsVisible(true)
+            view.showController()
         }
     }
 
@@ -3011,19 +4260,16 @@ class MainActivity : ComponentActivity() {
         cornerRadius = dp(24).toFloat()
     }
 
-    private fun stylePill(tv: TextView, active: Boolean) {
-        tv.background = GradientDrawable().apply {
-            setColor(if (active) 0x33FFB300 else 0x88141720.toInt())
-            setStroke(dp(1), if (active) 0x88FFB300.toInt() else 0x38FFFFFF)
-            cornerRadius = dp(24).toFloat()
-        }
-        tv.setTextColor(if (active) ACCENT else Color.WHITE)
+    private fun pillBg(fill: Int, radiusDp: Int) = GradientDrawable().apply {
+        setColor(fill)
+        setStroke(dp(1), PILL_RIM)
+        cornerRadius = dp(radiusDp).toFloat()
     }
 
-    private fun pill(value: String, action: () -> Unit) = label(value, 14f).apply {
+    private fun pill(value: String, action: () -> Unit) = label(value, 13f).apply {
         gravity = Gravity.CENTER
-        setPadding(dp(18), dp(9), dp(18), dp(9))
-        stylePill(this, false)
+        setPadding(dp(14), dp(7), dp(14), dp(7))
+        background = pillBg(PILL_BG, 20)
         setOnClickListener { action() }
     }
 
@@ -3046,7 +4292,9 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         statsPanel.removeCallbacks(updateStats)
         miniProgress.removeCallbacks(tickMiniProgress)
-        stopPcPoll()
+        if (!(isCurrentMediaFromPc() && player.isPlaying)) {
+            stopPcPoll()
+        }
         // Audio keeps playing; skip video decoding while nothing is visible
         val screenOn = getSystemService(PowerManager::class.java).isInteractive
         if (!isChangingConfigurations && (!isInPictureInPictureMode || !screenOn)) {
@@ -3058,7 +4306,11 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         statsPanel.removeCallbacks(updateStats)
         miniProgress.removeCallbacks(tickMiniProgress)
+        orientationListener?.disable()
         stopPcPoll()
+        if (isFinishing && !isChangingConfigurations) {
+            pcClient.disconnectAllBlocking(350L)
+        }
         try {
             contentResolver.unregisterContentObserver(settingsObserver)
         } catch (_: Exception) {
