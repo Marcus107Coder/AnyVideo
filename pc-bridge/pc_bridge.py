@@ -23,7 +23,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 VERSION = "1.4"
 DEFAULT_PORT = 8765
@@ -141,9 +141,14 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> No
 
 class FastHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
 
     def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
         super().server_bind()
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
@@ -215,6 +220,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         try:
+            self.connection.settimeout(60.0)
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
@@ -309,9 +315,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        raw_name = os.path.basename(path)
+        ascii_name = raw_name.encode("ascii", "replace").decode("ascii").replace('"', "_")
+        utf8_name = quote(raw_name, safe="")
         self.send_header(
             "Content-Disposition",
-            f'inline; filename="{os.path.basename(path).replace(chr(34), "_")}"',
+            f'inline; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
         )
         self.end_headers()
         if head_only or length == 0:
@@ -577,13 +586,43 @@ def connected_adb_serials(adb: str) -> list[str]:
     return serials
 
 
+def restart_adb_server(adb: str) -> None:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        subprocess.run(
+            [adb, "kill-server"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5, creationflags=flags,
+        )
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            [adb, "start-server"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10, creationflags=flags,
+        )
+    except Exception:
+        pass
+
+
 def adb_reverse_loop(adb: str, port: int, stop_event: threading.Event) -> None:
     last_active: tuple[str, ...] | None = None
+    empty_polls = 0
     rule = f"tcp:{port}"
     while not stop_event.is_set():
         active: list[str] = []
         try:
-            for serial in connected_adb_serials(adb):
+            serials = connected_adb_serials(adb)
+            if not serials:
+                empty_polls += 1
+                if empty_polls >= 4:
+                    empty_polls = 0
+                    restart_adb_server(adb)
+                    serials = connected_adb_serials(adb)
+            else:
+                empty_polls = 0
+            for serial in serials:
                 lst = subprocess.run(
                     [adb, "-s", serial, "reverse", "--list"],
                     capture_output=True, text=True, timeout=5,
@@ -629,6 +668,13 @@ def main() -> None:
     PAIR_REQUIRED = not args.no_pair
     PAIR_CODE = args.code.strip() or f"{secrets.randbelow(1_000_000):06d}"
 
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(line_buffering=True)
+            except Exception:
+                pass
+
     adb = find_adb()
     stop_event = threading.Event()
     if adb:
@@ -653,8 +699,9 @@ def main() -> None:
 
     try:
         server = FastHTTPServer((args.host, args.port), BridgeHandler)
-    except OSError:
-        # Another bridge instance is already listening on this port
+    except OSError as e:
+        if sys.stderr is not None:
+            print(f"[ERROR] Port {args.port} is already in use or blocked ({e}). Close the other bridge window first.")
         return
     if sys.stdout is not None:
         print(f"AnyVideo PC Bridge v{VERSION} listening on http://{args.host}:{args.port}")

@@ -11,6 +11,8 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -59,13 +61,15 @@ class PcConnectView(
 
         val header = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            val back = label("←", 16f).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                background = rounded(0x33FFFFFF, 24)
+            val back = ImageButton(context).apply {
+                setImageResource(R.drawable.ic_arrow_back)
+                contentDescription = "Back"
+                background = rounded(0x26FFFFFF, 24)
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                scaleType = ImageView.ScaleType.FIT_CENTER
                 setOnClickListener { onClose() }
             }
-            addView(back, LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            addView(back, LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
             val titles = LinearLayout(context).apply {
                 orientation = VERTICAL
                 addView(label("Connect to PC", 22f).apply { typeface = Typeface.DEFAULT_BOLD })

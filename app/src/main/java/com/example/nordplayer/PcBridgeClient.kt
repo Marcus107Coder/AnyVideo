@@ -16,6 +16,7 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Collections
@@ -253,6 +254,8 @@ class PcBridgeClient(private val context: Context) {
                             }
                             found[url] = DiscoveredPc(host, url, label, quick)
                         }
+                    } catch (_: SocketTimeoutException) {
+                        continue
                     } catch (_: Exception) {
                         break
                     }
@@ -432,7 +435,7 @@ class PcBridgeClient(private val context: Context) {
         cancel: AtomicBoolean,
         onProgress: (done: Long, total: Long) -> Unit
     ): String {
-        val conn = open("/api/file?path=${enc(entry.path)}", "GET", 15_000)
+        val conn = open("/api/file?path=${enc(entry.path)}", "GET", 15_000, readTimeoutMs = 60_000)
         try {
             val code = conn.responseCode
             if (code == 401) throw PcAuthException("Pairing code required")
@@ -442,12 +445,16 @@ class PcBridgeClient(private val context: Context) {
             if (Build.VERSION.SDK_INT >= 29) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
-                    put(MediaStore.Downloads.MIME_TYPE, entry.mime)
+                    put(MediaStore.Downloads.MIME_TYPE, entry.mime.ifBlank { "application/octet-stream" })
                     put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/AnyVideo")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw RuntimeException("Couldn't create destination file")
+                val uri = try {
+                    resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                } catch (_: Exception) {
+                    values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                } ?: throw RuntimeException("Couldn't create destination file")
                 try {
                     resolver.openOutputStream(uri)?.use { out ->
                         conn.inputStream.use { input ->
@@ -512,7 +519,7 @@ class PcBridgeClient(private val context: Context) {
         }
         if (fileSize < 0) throw RuntimeException("Could not determine file size for upload")
 
-        val conn = open("/api/upload?path=${enc(targetFolder)}&name=${enc(fileName)}", "PUT", 20_000)
+        val conn = open("/api/upload?path=${enc(targetFolder)}&name=${enc(fileName)}", "PUT", 20_000, readTimeoutMs = 60_000)
         try {
             conn.doOutput = true
             conn.setFixedLengthStreamingMode(fileSize)
@@ -558,13 +565,18 @@ class PcBridgeClient(private val context: Context) {
         onProgress(done, total)
     }
 
-    private fun open(pathAndQuery: String, method: String, timeoutMs: Int): HttpURLConnection {
+    private fun open(
+        pathAndQuery: String,
+        method: String,
+        timeoutMs: Int,
+        readTimeoutMs: Int = timeoutMs.coerceAtLeast(30_000).let {
+            if (pathAndQuery.startsWith("/api/ping")) timeoutMs else it
+        }
+    ): HttpURLConnection {
         val conn = URL("$baseUrl$pathAndQuery").openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs.coerceAtLeast(30_000).let {
-            if (pathAndQuery.startsWith("/api/ping")) timeoutMs else it
-        }
+        conn.readTimeout = readTimeoutMs
         val code = getPairCode()
         if (code.isNotEmpty()) {
             conn.setRequestProperty("X-AnyVideo-Code", code)

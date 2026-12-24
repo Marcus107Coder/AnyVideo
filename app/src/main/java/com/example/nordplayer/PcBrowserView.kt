@@ -9,13 +9,14 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.text.TextUtils
 import android.text.format.Formatter
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
@@ -24,10 +25,11 @@ import android.widget.Toast
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 private class PcRowData(
-    val icon: String,
+    val iconRes: Int,
     val title: String,
     val subtitle: String,
     val accent: Boolean = false,
@@ -35,12 +37,19 @@ private class PcRowData(
     val onLongClick: (() -> Unit)? = null
 )
 
+private enum class PcSortMode(val label: String) {
+    NAME_ASC("Name (A–Z)"),
+    NAME_DESC("Name (Z–A)"),
+    NEWEST("Newest first"),
+    LARGEST("Largest first")
+}
+
 /** Full two-way PC File Browser backed by [PcBridgeClient] over reverse USB or LAN. */
 @SuppressLint("ViewConstructor")
 class PcBrowserView(
     context: Context,
     private val client: PcBridgeClient,
-    private val onPlayRemote: (uri: Uri, name: String, sizeBytes: Long) -> Unit,
+    private val onPlayRemote: (queue: List<PlaylistEntry>, index: Int) -> Unit,
     private val onPickUploadFile: () -> Unit,
     private val onSwitchPc: () -> Unit,
     private val onAuthRequired: () -> Unit,
@@ -48,9 +57,15 @@ class PcBrowserView(
 ) : LinearLayout(context) {
 
     private var rows = listOf<PcRowData>()
+    private var lastListing: PcListing? = null
+    private var playableQueue = listOf<PlaylistEntry>()
+    private val prefs = context.getSharedPreferences("player_ui", Context.MODE_PRIVATE)
+    private var sortMode = PcSortMode.entries.getOrElse(prefs.getInt("pc_sort", 0)) { PcSortMode.NAME_ASC }
     private var currentPath: String? = null
     private var parentPath: String = ""
     private var pcHost: String = "PC"
+    private var disconnected = false
+    private val navSeq = AtomicInteger(0)
 
     private val heading = text(22f).apply {
         typeface = Typeface.DEFAULT_BOLD
@@ -58,7 +73,11 @@ class PcBrowserView(
         ellipsize = TextUtils.TruncateAt.END
         text = "PC Files"
     }
-    private val status = text(12f).apply { alpha = 0.65f }
+    private val status = text(12f).apply {
+        setTextColor(0x99FFFFFF.toInt())
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.MIDDLE
+    }
     private val uploadBtn = iconBtn(R.drawable.ic_upload, "Upload file from phone to PC") {
         val dir = currentPath
         if (dir == null) {
@@ -77,6 +96,8 @@ class PcBrowserView(
     }
     private val refreshBtn = iconBtn(R.drawable.ic_refresh, "Refresh") { reload() }
     private val switchPcBtn = iconBtn(R.drawable.ic_pc_usb, "Switch PC / Connect Wi-Fi") { onSwitchPc() }
+    private val moreBtn = iconBtn(R.drawable.ic_more_vert, "More options") { showHeaderActionsMenu() }
+    private val closeBtn = iconBtn(R.drawable.ic_close, "Back to home library") { exitToLibrary() }
 
     private val adapter = object : BaseAdapter() {
         override fun getCount() = rows.size
@@ -101,35 +122,44 @@ class PcBrowserView(
     }
 
     private inner class RowView : LinearLayout(context) {
-        private val badge = text(20f).apply {
-            gravity = Gravity.CENTER
-            background = rounded(0x22FFFFFF, 10)
+        private val iconWrap = FrameLayout(context).apply {
+            background = rounded(0x1EFFFFFF, 14)
+        }
+        private val iconView = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
         private val title = text(15f).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
-        private val sub = text(12f).apply { alpha = 0.6f }
+        private val sub = text(12f).apply { setTextColor(0x99FFFFFF.toInt()) }
 
         init {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, dp(8))
-            addView(badge, LayoutParams(dp(48), dp(48)))
+            iconWrap.addView(iconView, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            addView(iconWrap, LayoutParams(dp(46), dp(46)))
             val col = LinearLayout(context).apply {
                 orientation = VERTICAL
                 setPadding(dp(14), 0, 0, 0)
                 addView(title)
-                addView(sub)
+                addView(sub, LayoutParams(-1, -2).apply { topMargin = dp(2) })
             }
             addView(col, LayoutParams(0, -2, 1f))
         }
 
         fun bind(data: PcRowData) {
-            badge.text = data.icon
-            badge.setBackgroundColor(Color.TRANSPARENT)
-            badge.background = rounded(if (data.accent) 0x33FFB300 else 0x22FFFFFF, 10)
+            iconView.setImageResource(data.iconRes)
+            if (data.accent) {
+                iconWrap.background = rounded(0x33FFB300, 14)
+                iconView.setColorFilter(Color.rgb(255, 200, 70))
+                title.setTextColor(Color.rgb(255, 214, 110))
+            } else {
+                iconWrap.background = rounded(0x1AFFFFFF, 14)
+                iconView.setColorFilter(Color.rgb(220, 222, 232))
+                title.setTextColor(Color.WHITE)
+            }
             title.text = data.title
-            title.setTextColor(if (data.accent) Color.rgb(255, 208, 96) else Color.WHITE)
             sub.text = data.subtitle
         }
     }
@@ -140,27 +170,86 @@ class PcBrowserView(
 
         val header = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            val back = text(16f).apply {
-                text = "←"
-                gravity = Gravity.CENTER
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                background = rounded(0x33FFFFFF, 24)
-                setOnClickListener { navigateBack() }
-            }
-            addView(back, LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+            val back = iconBtn(R.drawable.ic_arrow_back, "Back") { navigateBack() }
+            addView(back, LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(10) })
             val titles = LinearLayout(context).apply {
                 orientation = VERTICAL
+                setPadding(0, 0, dp(8), 0)
                 addView(heading)
-                addView(status)
+                addView(status, LayoutParams(-1, -2).apply { topMargin = dp(2) })
             }
             addView(titles, LayoutParams(0, -2, 1f))
-            addView(uploadBtn, LayoutParams(dp(40), dp(40)))
-            addView(mkdirBtn, LayoutParams(dp(40), dp(40)))
-            addView(refreshBtn, LayoutParams(dp(40), dp(40)))
-            addView(switchPcBtn, LayoutParams(dp(40), dp(40)))
+            addView(uploadBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
+            addView(mkdirBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
+            addView(refreshBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
+            addView(switchPcBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
+            addView(moreBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
+            addView(closeBtn, LayoutParams(dp(38), dp(38)))
         }
         addView(header, LayoutParams(-1, -2))
-        addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+        addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(10) })
+        syncHeaderButtons(resources.displayMetrics.widthPixels)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw && w > 0) post { syncHeaderButtons(w) }
+    }
+
+    private fun syncHeaderButtons(widthPx: Int) {
+        val compact = widthPx < dp(540)
+        val inlineVis = if (compact) GONE else VISIBLE
+        uploadBtn.visibility = inlineVis
+        mkdirBtn.visibility = inlineVis
+        refreshBtn.visibility = inlineVis
+        switchPcBtn.visibility = inlineVis
+        moreBtn.visibility = VISIBLE
+    }
+
+    private fun showHeaderActionsMenu() {
+        val compact = width < dp(540)
+        val actions = mutableListOf<String>()
+        if (compact) {
+            if (currentPath != null) {
+                actions += "Upload from phone"
+                actions += "New folder on PC"
+            }
+            actions += "Refresh"
+            actions += "Switch PC / Connect Wi-Fi"
+        }
+        actions += "Sort by (${sortMode.label})"
+        AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(heading.text.toString().ifBlank { "PC Options" })
+            .setItems(actions.toTypedArray()) { _, idx ->
+                when (actions[idx]) {
+                    "Upload from phone" -> onPickUploadFile()
+                    "New folder on PC" -> currentPath?.let { promptNewFolder(it) }
+                    "Refresh" -> reload()
+                    "Switch PC / Connect Wi-Fi" -> onSwitchPc()
+                    else -> showSortDialog()
+                }
+            }
+            .show()
+    }
+
+    private fun showSortDialog() {
+        val modes = PcSortMode.entries
+        val labels = modes.map { m -> if (m == sortMode) "✓  ${m.label}" else m.label }.toTypedArray()
+        AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Sort directory by")
+            .setItems(labels) { _, which ->
+                sortMode = modes[which]
+                prefs.edit().putInt("pc_sort", sortMode.ordinal).apply()
+                lastListing?.let { renderListing(it) }
+            }
+            .show()
+    }
+
+    fun isDisconnected(): Boolean = disconnected
+
+    private fun exitToLibrary() {
+        navSeq.incrementAndGet()
+        onClose()
     }
 
     fun setBottomSpace(px: Int) {
@@ -169,22 +258,24 @@ class PcBrowserView(
     }
 
     fun openRoot() {
+        disconnected = false
+        lastListing = null
         currentPath = null
         parentPath = ""
         loadRoots()
     }
 
-    /** Returns true if it navigated up inside the PC browser; false if caller should close it. */
+    /** Returns true if it handled navigation; exits straight to library if PC Bridge disconnected. */
     fun navigateBack(): Boolean {
         val dir = currentPath
-        if (dir == null) {
-            onClose()
+        if (dir == null || disconnected) {
+            exitToLibrary()
             return true
         }
         if (parentPath.isEmpty()) {
             openRoot()
         } else {
-            openFolder(parentPath)
+            openFolder(parentPath, exitOnDisconnect = true)
         }
         return true
     }
@@ -209,14 +300,17 @@ class PcBrowserView(
     }
 
     private fun loadRoots() {
+        val seq = navSeq.incrementAndGet()
         heading.text = "PC Files"
-        status.text = "Connecting to PC…"
+        status.text = "Connecting to ${client.baseUrl}…"
         uploadBtn.alpha = 0.35f
         mkdirBtn.alpha = 0.35f
         thread {
             try {
                 val roots = client.roots()
                 post {
+                    if (navSeq.get() != seq) return@post
+                    disconnected = false
                     pcHost = roots.host
                     heading.text = roots.host
                     val connKind = if (client.baseUrl.contains("127.0.0.1")) "USB Cable" else "Wi-Fi / Remote"
@@ -224,7 +318,7 @@ class PcBrowserView(
                     val listRows = mutableListOf<PcRowData>()
                     roots.shortcuts.forEach { s ->
                         listRows += PcRowData(
-                            icon = "★",
+                            iconRes = R.drawable.ic_star,
                             title = s.name,
                             subtitle = s.path,
                             accent = true,
@@ -235,7 +329,7 @@ class PcBrowserView(
                         val free = Formatter.formatShortFileSize(context, d.free)
                         val total = Formatter.formatShortFileSize(context, d.total)
                         listRows += PcRowData(
-                            icon = "💾",
+                            iconRes = R.drawable.ic_drive,
                             title = d.name,
                             subtitle = "$free free of $total",
                             onClick = { openFolder(d.path) }
@@ -246,11 +340,15 @@ class PcBrowserView(
                 }
             } catch (e: PcAuthException) {
                 post {
+                    if (navSeq.get() != seq) return@post
+                    disconnected = true
                     status.text = "Pairing code needed…"
                     onAuthRequired()
                 }
             } catch (e: Exception) {
                 post {
+                    if (navSeq.get() != seq) return@post
+                    disconnected = true
                     status.text = "Disconnected — tap the PC icon above to switch/scan"
                     rows = emptyList()
                     adapter.notifyDataSetChanged()
@@ -259,63 +357,102 @@ class PcBrowserView(
         }
     }
 
-    private fun openFolder(path: String) {
+    private fun sortEntries(entries: List<PcEntry>): List<PcEntry> {
+        val dirs = entries.filter { it.isDir }
+        val files = entries.filter { !it.isDir }
+        val sortedDirs = when (sortMode) {
+            PcSortMode.NAME_DESC -> dirs.sortedByDescending { it.name.lowercase() }
+            PcSortMode.NEWEST -> dirs.sortedByDescending { it.mtime }
+            else -> dirs.sortedBy { it.name.lowercase() }
+        }
+        val sortedFiles = when (sortMode) {
+            PcSortMode.NAME_ASC -> files.sortedBy { it.name.lowercase() }
+            PcSortMode.NAME_DESC -> files.sortedByDescending { it.name.lowercase() }
+            PcSortMode.NEWEST -> files.sortedByDescending { it.mtime }
+            PcSortMode.LARGEST -> files.sortedByDescending { it.size }
+        }
+        return sortedDirs + sortedFiles
+    }
+
+    private fun renderListing(listing: PcListing) {
+        val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
+        val sorted = sortEntries(listing.entries)
+        val playableEntries = sorted.filter { it.isVideo || it.isAudio }
+        val queue = playableEntries.map { PlaylistEntry(client.fileStreamUrl(it.path), it.name, it.size) }
+        playableQueue = queue
+        rows = sorted.map { e ->
+            val detail = if (e.isDir) {
+                "Folder  •  ${df.format(Date(e.mtime))}"
+            } else {
+                val sz = Formatter.formatShortFileSize(context, e.size)
+                val tag = when {
+                    e.isVideo -> "Video  •  "
+                    e.isAudio -> "Audio  •  "
+                    else -> ""
+                }
+                "$tag$sz  •  ${df.format(Date(e.mtime))}"
+            }
+            val playable = e.isVideo || e.isAudio
+            val playIdx = if (playable) playableEntries.indexOfFirst { it.path == e.path }.coerceAtLeast(0) else 0
+            PcRowData(
+                iconRes = when {
+                    e.isDir -> R.drawable.ic_folder
+                    e.isVideo -> R.drawable.ic_video_file
+                    e.isAudio -> R.drawable.ic_headphones
+                    else -> R.drawable.ic_file
+                },
+                title = e.name,
+                subtitle = detail,
+                accent = playable,
+                onClick = {
+                    if (e.isDir) openFolder(e.path)
+                    else if (playable) onPlayRemote(queue, playIdx)
+                    else showEntryMenu(e)
+                },
+                onLongClick = { showEntryMenu(e) }
+            )
+        }
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun openFolder(path: String, exitOnDisconnect: Boolean = false) {
+        val seq = navSeq.incrementAndGet()
         status.text = "Loading…"
         uploadBtn.alpha = 1f
         mkdirBtn.alpha = 1f
         thread {
             try {
                 val listing = client.list(path)
-                val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
                 post {
+                    if (navSeq.get() != seq) return@post
+                    disconnected = false
                     currentPath = listing.path
                     parentPath = listing.parent
                     heading.text = listing.path.trimEnd('\\', '/').substringAfterLast('\\')
                         .substringAfterLast('/').ifEmpty { listing.path }
                     status.text = "${listing.path}  •  ${listing.entries.size} items"
-                    rows = listing.entries.map { e ->
-                        val detail = if (e.isDir) {
-                            "Folder  •  ${df.format(Date(e.mtime))}"
-                        } else {
-                            val sz = Formatter.formatShortFileSize(context, e.size)
-                            val tag = when {
-                                e.isVideo -> "Video  •  "
-                                e.isAudio -> "Audio  •  "
-                                else -> ""
-                            }
-                            "$tag$sz  •  ${df.format(Date(e.mtime))}"
-                        }
-                        val playable = e.isVideo || e.isAudio
-                        PcRowData(
-                            icon = when {
-                                e.isDir -> "📁"
-                                e.isVideo -> "▶"
-                                e.isAudio -> "♫"
-                                else -> "📄"
-                            },
-                            title = e.name,
-                            subtitle = detail,
-                            accent = playable,
-                            onClick = {
-                                if (e.isDir) openFolder(e.path)
-                                else if (playable) onPlayRemote(client.fileStreamUrl(e.path), e.name, e.size)
-                                else showEntryMenu(e)
-                            },
-                            onLongClick = { showEntryMenu(e) }
-                        )
-                    }
-                    adapter.notifyDataSetChanged()
+                    lastListing = listing
+                    renderListing(listing)
                     list.setSelection(0)
                 }
             } catch (e: PcAuthException) {
                 post {
+                    if (navSeq.get() != seq) return@post
+                    disconnected = true
                     status.text = "Pairing code needed…"
                     onAuthRequired()
                 }
             } catch (e: Exception) {
                 post {
-                    status.text = "Error: ${e.message}"
-                    Toast.makeText(context, "Couldn't open folder: ${e.message}", Toast.LENGTH_LONG).show()
+                    if (navSeq.get() != seq) return@post
+                    disconnected = true
+                    if (exitOnDisconnect) {
+                        Toast.makeText(context, "PC Bridge disconnected", Toast.LENGTH_SHORT).show()
+                        exitToLibrary()
+                    } else {
+                        status.text = "Disconnected (tap close or Back): ${e.message}"
+                        Toast.makeText(context, "PC Bridge unreachable: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -332,8 +469,12 @@ class PcBrowserView(
             .setTitle(entry.name)
             .setItems(actions.toTypedArray()) { _, idx ->
                 when (actions[idx]) {
-                    "Play directly (no copy)" ->
-                        onPlayRemote(client.fileStreamUrl(entry.path), entry.name, entry.size)
+                    "Play directly (no copy)" -> {
+                        val q = playableQueue
+                        val idx = q.indexOfFirst { it.name == entry.name }.coerceAtLeast(0)
+                        val queue = if (q.isNotEmpty()) q else listOf(PlaylistEntry(client.fileStreamUrl(entry.path), entry.name, entry.size))
+                        onPlayRemote(queue, idx)
+                    }
                     "Download to phone (Downloads/AnyVideo)" -> startDownload(entry)
                     "Rename" -> promptRename(entry)
                     "Delete from PC" -> confirmDelete(entry)
@@ -365,6 +506,7 @@ class PcBrowserView(
         val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
             isIndeterminate = true
+            keepScreenOn = true
         }
         val pct = text(12f).apply { alpha = 0.7f; text = "Preparing…" }
         box.addView(msg)
@@ -505,9 +647,9 @@ class PcBrowserView(
     private fun iconBtn(res: Int, desc: String, action: () -> Unit) = ImageButton(context).apply {
         setImageResource(res)
         contentDescription = desc
-        val ripple = TypedValue()
-        context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true)
-        setBackgroundResource(ripple.resourceId)
+        background = rounded(0x22FFFFFF, 20)
+        setPadding(dp(9), dp(9), dp(9), dp(9))
+        scaleType = ImageView.ScaleType.FIT_CENTER
         setOnClickListener { action() }
     }
 }
