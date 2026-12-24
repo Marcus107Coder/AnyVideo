@@ -1,10 +1,9 @@
 @echo off
-title AnyVideo PC Bridge — Enable Auto-Start
-if exist "%~dp0AnyVideo-PC-Bridge.exe" (
-    "%~dp0AnyVideo-PC-Bridge.exe" --install-startup
-    start "" "%~dp0AnyVideo-PC-Bridge.exe" --host 0.0.0.0 --tray
-    echo AnyVideo PC Bridge is now running in your Windows System Tray and will auto-start at login.
+python -c "import sys; sys.path.insert(0, r'%~dp0'); import pc_bridge; pc_bridge.enable_startup(r'%~dp0pc_bridge_app.py')"
+where pythonw >nul 2>nul
+if %errorlevel%==0 (
+    start "" pythonw "%~dp0pc_bridge_app.py" --tray
 ) else (
-    echo AnyVideo-PC-Bridge.exe not found in this folder.
+    start "" python "%~dp0pc_bridge_app.py" --tray
 )
-pause
+exit /b 0

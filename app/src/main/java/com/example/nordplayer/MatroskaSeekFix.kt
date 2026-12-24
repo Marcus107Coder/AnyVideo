@@ -267,6 +267,7 @@ fun findSeekFix(context: Context, uri: Uri): List<Patch> = analyzeMkvSeek(contex
 class HdrBitstreamInfo(
     val type: String, // "HDR10" or "HLG"
     val staticInfo: ByteArray?,
+    val maxNits: Int,
     val summary: String
 )
 
@@ -337,6 +338,205 @@ private fun unescapeRbsp(nal: ByteArray, start: Int = 0): ByteArray {
     return rbsp.copyOf(outLen)
 }
 
+private class HevcBitReader(private val data: ByteArray) {
+    private var bitPos = 0
+
+    fun remainingBits(): Int = (data.size * 8) - bitPos
+
+    fun readBits(n: Int): Int {
+        if (n <= 0 || remainingBits() < n) return -1
+        var out = 0
+        for (i in 0 until n) {
+            val b = (data[bitPos ushr 3].toInt() ushr (7 - (bitPos and 7))) and 1
+            out = (out shl 1) or b
+            bitPos++
+        }
+        return out
+    }
+
+    fun readFlag(): Boolean = readBits(1) == 1
+
+    fun skipBits(n: Int): Boolean {
+        if (n < 0 || remainingBits() < n) return false
+        bitPos += n
+        return true
+    }
+
+    fun readUe(): Int {
+        var zeros = 0
+        while (remainingBits() > 0 && readBits(1) == 0) {
+            zeros++
+            if (zeros > 30) return -1
+        }
+        if (zeros == 0) return 0
+        val suffix = readBits(zeros)
+        if (suffix < 0) return -1
+        return ((1 shl zeros) - 1) + suffix
+    }
+
+    fun skipSe(): Boolean = readUe() >= 0
+}
+
+private fun skipHevcScalingList(br: HevcBitReader): Boolean {
+    for (sizeId in 0..3) {
+        val step = if (sizeId == 3) 3 else 1
+        var matrixId = 0
+        while (matrixId < 6) {
+            if (br.remainingBits() < 1) return false
+            if (!br.readFlag()) {
+                if (br.readUe() < 0) return false
+            } else {
+                val coefNum = minOf(64, 1 shl (4 + (sizeId shl 1)))
+                if (sizeId > 1 && !br.skipSe()) return false
+                for (i in 0 until coefNum) {
+                    if (!br.skipSe()) return false
+                }
+            }
+            matrixId += step
+        }
+    }
+    return true
+}
+
+/**
+ * Parses an HEVC SPS RBSP (NAL type 33, bytes after the 2-byte NAL header)
+ * to extract exact colour_primaries / transfer_characteristics from VUI parameters.
+ */
+private fun parseHevcSpsHdrType(rbsp: ByteArray): String? {
+    val br = HevcBitReader(rbsp)
+    if (!br.skipBits(4)) return null // sps_video_parameter_set_id
+    val maxSubLayersMinus1 = br.readBits(3)
+    if (maxSubLayersMinus1 < 0 || maxSubLayersMinus1 > 6) return null
+    if (!br.skipBits(1)) return null // sps_temporal_id_nesting_flag
+
+    // profile_tier_level(1, maxSubLayersMinus1)
+    if (!br.skipBits(96)) return null // general profile + flags + level_idc
+    val subProfilePresent = BooleanArray(maxSubLayersMinus1)
+    val subLevelPresent = BooleanArray(maxSubLayersMinus1)
+    for (i in 0 until maxSubLayersMinus1) {
+        if (br.remainingBits() < 2) return null
+        subProfilePresent[i] = br.readFlag()
+        subLevelPresent[i] = br.readFlag()
+    }
+    if (maxSubLayersMinus1 > 0) {
+        if (!br.skipBits(2 * (8 - maxSubLayersMinus1))) return null
+    }
+    for (i in 0 until maxSubLayersMinus1) {
+        if (subProfilePresent[i] && !br.skipBits(88)) return null
+        if (subLevelPresent[i] && !br.skipBits(8)) return null
+    }
+
+    if (br.readUe() < 0) return null // sps_seq_parameter_set_id
+    val chromaFormatIdc = br.readUe()
+    if (chromaFormatIdc < 0) return null
+    if (chromaFormatIdc == 3 && !br.skipBits(1)) return null // separate_colour_plane_flag
+    if (br.readUe() < 0 || br.readUe() < 0) return null // width, height
+    if (br.remainingBits() < 1) return null
+    if (br.readFlag()) { // conformance_window_flag
+        repeat(4) { if (br.readUe() < 0) return null }
+    }
+    val bitDepthLumaMinus8 = br.readUe()
+    val bitDepthChromaMinus8 = br.readUe()
+    if (bitDepthLumaMinus8 < 0 || bitDepthChromaMinus8 < 0) return null
+    val log2MaxPocLsbMinus4 = br.readUe()
+    if (log2MaxPocLsbMinus4 < 0) return null
+
+    if (br.remainingBits() < 1) return null
+    val subOrderingPresent = br.readFlag()
+    val startSub = if (subOrderingPresent) 0 else maxSubLayersMinus1
+    for (i in startSub..maxSubLayersMinus1) {
+        repeat(3) { if (br.readUe() < 0) return null }
+    }
+    repeat(6) { if (br.readUe() < 0) return null } // coding/transform sizes & depths
+
+    if (br.remainingBits() < 1) return null
+    if (br.readFlag()) { // scaling_list_enabled_flag
+        if (br.remainingBits() < 1) return null
+        if (br.readFlag() && !skipHevcScalingList(br)) return null
+    }
+    if (!br.skipBits(2)) return null // amp_enabled_flag, sample_adaptive_offset_enabled_flag
+    if (br.remainingBits() < 1) return null
+    if (br.readFlag()) { // pcm_enabled_flag
+        if (!br.skipBits(8)) return null
+        if (br.readUe() < 0 || br.readUe() < 0) return null
+        if (!br.skipBits(1)) return null
+    }
+
+    val numStRps = br.readUe()
+    if (numStRps < 0 || numStRps > 64) return null
+    val numDeltaPocs = IntArray(numStRps)
+    for (i in 0 until numStRps) {
+        val interPred = if (i != 0) {
+            if (br.remainingBits() < 1) return null
+            br.readFlag()
+        } else false
+        if (interPred) {
+            val deltaIdxMinus1 = if (i == numStRps) br.readUe() else 0
+            if (deltaIdxMinus1 < 0) return null
+            val refIdx = i - (deltaIdxMinus1 + 1)
+            if (refIdx < 0 || refIdx >= i) return null
+            if (!br.skipBits(1) || br.readUe() < 0) return null
+            var cnt = 0
+            for (j in 0..numDeltaPocs[refIdx]) {
+                if (br.remainingBits() < 1) return null
+                val used = br.readFlag()
+                var keep = used
+                if (!used) {
+                    if (br.remainingBits() < 1) return null
+                    keep = br.readFlag()
+                }
+                if (keep) cnt++
+            }
+            numDeltaPocs[i] = cnt
+        } else {
+            val numNeg = br.readUe()
+            val numPos = br.readUe()
+            if (numNeg < 0 || numPos < 0 || numNeg + numPos > 64) return null
+            for (j in 0 until numNeg) {
+                if (br.readUe() < 0 || !br.skipBits(1)) return null
+            }
+            for (j in 0 until numPos) {
+                if (br.readUe() < 0 || !br.skipBits(1)) return null
+            }
+            numDeltaPocs[i] = numNeg + numPos
+        }
+    }
+
+    if (br.remainingBits() < 1) return null
+    if (br.readFlag()) { // long_term_ref_pics_present_flag
+        val nLt = br.readUe()
+        if (nLt < 0 || nLt > 64) return null
+        val pocBits = (log2MaxPocLsbMinus4 + 4).coerceIn(4, 16)
+        repeat(nLt) { if (!br.skipBits(pocBits + 1)) return null }
+    }
+    if (!br.skipBits(2)) return null // temporal_mvp, strong_intra_smoothing
+    if (br.remainingBits() < 1 || !br.readFlag()) return null // vui_parameters_present_flag
+
+    // vui_parameters()
+    if (br.remainingBits() < 1) return null
+    if (br.readFlag()) { // aspect_ratio_info_present_flag
+        val idc = br.readBits(8)
+        if (idc < 0) return null
+        if (idc == 255 && !br.skipBits(32)) return null
+    }
+    if (br.remainingBits() < 1) return null
+    if (br.readFlag() && !br.skipBits(1)) return null // overscan_info_present_flag
+    if (br.remainingBits() < 1 || !br.readFlag()) return null // video_signal_type_present_flag
+    if (!br.skipBits(4)) return null // video_format(3), video_full_range_flag(1)
+    if (br.remainingBits() < 1 || !br.readFlag()) return null // colour_description_present_flag
+    val primaries = br.readBits(8)
+    val transfer = br.readBits(8)
+    val matrix = br.readBits(8)
+    if (primaries < 0 || transfer < 0 || matrix < 0) return null
+
+    if (bitDepthLumaMinus8 + 8 < 10 || primaries != 9) return null
+    return when (transfer) {
+        16 -> "HDR10"
+        18 -> "HLG"
+        else -> null
+    }
+}
+
 /**
  * Inspects HEVC `hvcC` / Annex-B initialization data (SPS VUI + PREFIX_SEI 137/144)
  * for HDR10/HLG and optional CTA-861.3 static mastering metadata.
@@ -352,23 +552,14 @@ fun extractHdrInfoFromHevcInitData(initData: List<ByteArray>): HdrBitstreamInfo?
         var maxFall = 0
 
         for (raw in initData) {
-            if (raw.size < 16) continue
-            val rbsp = unescapeRbsp(raw)
-            val sb = StringBuilder(rbsp.size * 8)
-            for (b in rbsp) {
-                val v = b.toInt() and 0xFF
-                for (bit in 7 downTo 0) sb.append(if ((v ushr bit) and 1 == 1) '1' else '0')
-            }
-            val bits = sb.toString()
-            if (hdrType == null) {
-                if (bits.contains("1000010010001000000001001")) hdrType = "HDR10"
-                else if (bits.contains("1000010010001001000001001")) hdrType = "HLG"
-            }
-
-            // Parse SEI NAL units (nal_unit_type 39 = PREFIX_SEI_NUT, 40 = SUFFIX_SEI_NUT)
+            if (raw.size < 6) continue
             for (nal in splitHevcNalUnits(raw)) {
                 if (nal.size < 4) continue
                 val nalType = (nal[0].toInt() ushr 1) and 0x3F
+                if (nalType == 33 && hdrType == null) {
+                    hdrType = parseHevcSpsHdrType(unescapeRbsp(nal, 2))
+                    continue
+                }
                 if (nalType != 39 && nalType != 40) continue
                 val payload = unescapeRbsp(nal, 2)
                 var p = 0
@@ -424,6 +615,11 @@ fun extractHdrInfoFromHevcInitData(initData: List<ByteArray>): HdrBitstreamInfo?
             }
         }
         if (hdrType == null) return null
+        val peakNits = when {
+            maxCll in 400..10000 -> maxCll
+            maxLumNits in 400..10000 -> maxLumNits
+            else -> 1000
+        }
         val summary = buildString {
             append(hdrType)
             if (hasMastering) append(" master=${maxLumNits}nits")
@@ -433,10 +629,22 @@ fun extractHdrInfoFromHevcInitData(initData: List<ByteArray>): HdrBitstreamInfo?
         HdrBitstreamInfo(
             type = hdrType,
             staticInfo = if (hasMastering || hasCll) cta861 else null,
+            maxNits = peakNits,
             summary = summary
         )
     } catch (_: Exception) {
         null
+    }
+}
+
+fun extractMaxNitsFromCta861(bytes: ByteArray?): Int? {
+    if (bytes == null || bytes.size < 25) return null
+    val maxLum = (bytes[17].toInt() and 0xFF) or ((bytes[18].toInt() and 0xFF) shl 8)
+    val maxCll = (bytes[21].toInt() and 0xFF) or ((bytes[22].toInt() and 0xFF) shl 8)
+    return when {
+        maxCll in 400..10000 -> maxCll
+        maxLum in 400..10000 -> maxLum
+        else -> null
     }
 }
 

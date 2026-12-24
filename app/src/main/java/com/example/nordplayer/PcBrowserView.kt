@@ -43,7 +43,10 @@ class PcBrowserView(
     private val onPlayRemote: (uri: Uri, name: String, sizeBytes: Long) -> Unit,
     private val onPickUploadFile: () -> Unit,
     private val onSwitchPc: () -> Unit,
+    private val onDisconnectPc: () -> Unit,
+    private val onBlockPc: (host: String) -> Unit,
     private val onAuthRequired: () -> Unit,
+    private val onBrowsingFolder: () -> Unit,
     private val onClose: () -> Unit
 ) : LinearLayout(context) {
 
@@ -51,6 +54,7 @@ class PcBrowserView(
     private var currentPath: String? = null
     private var parentPath: String = ""
     private var pcHost: String = "PC"
+    private var lastLoadedBaseUrl: String = ""
 
     private val heading = text(22f).apply {
         typeface = Typeface.DEFAULT_BOLD
@@ -160,7 +164,38 @@ class PcBrowserView(
             addView(switchPcBtn, LayoutParams(dp(40), dp(40)))
         }
         addView(header, LayoutParams(-1, -2))
-        addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+
+        val connBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(2))
+            val disconnectBtn = labelPill("Disconnect", 0x26FFB300, Color.rgb(255, 195, 70)) {
+                onDisconnectPc()
+            }
+            val blockBtn = labelPill("Block PC", 0x24FF5566, Color.rgb(255, 130, 145)) {
+                AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Block $pcHost?")
+                    .setMessage("Disconnect and block $pcHost on this phone? You can unblock it later in Connect to PC.")
+                    .setPositiveButton("Block") { _, _ -> onBlockPc(pcHost) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            addView(disconnectBtn, LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+            addView(blockBtn, LayoutParams(-2, -2))
+        }
+        addView(connBar, LayoutParams(-1, -2))
+        addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(6) })
+    }
+
+    fun hasActiveStateFor(baseUrl: String): Boolean =
+        lastLoadedBaseUrl.equals(baseUrl.trimEnd('/'), ignoreCase = true) && rows.isNotEmpty()
+
+    fun resetBrowserState() {
+        currentPath = null
+        parentPath = ""
+        lastLoadedBaseUrl = ""
+        rows = emptyList()
+        adapter.notifyDataSetChanged()
     }
 
     fun setBottomSpace(px: Int) {
@@ -217,6 +252,7 @@ class PcBrowserView(
             try {
                 val roots = client.roots()
                 post {
+                    lastLoadedBaseUrl = client.baseUrl.trimEnd('/')
                     pcHost = roots.host
                     heading.text = roots.host
                     val connKind = if (client.baseUrl.contains("127.0.0.1")) "USB Cable" else "Wi-Fi / Remote"
@@ -244,6 +280,11 @@ class PcBrowserView(
                     rows = listRows
                     adapter.notifyDataSetChanged()
                 }
+            } catch (e: PcBlockedException) {
+                post {
+                    Toast.makeText(context, e.message ?: "Blocked by PC", Toast.LENGTH_LONG).show()
+                    onDisconnectPc()
+                }
             } catch (e: PcAuthException) {
                 post {
                     status.text = "Pairing code needed…"
@@ -268,6 +309,8 @@ class PcBrowserView(
                 val listing = client.list(path)
                 val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
                 post {
+                    lastLoadedBaseUrl = client.baseUrl.trimEnd('/')
+                    onBrowsingFolder()
                     currentPath = listing.path
                     parentPath = listing.parent
                     heading.text = listing.path.trimEnd('\\', '/').substringAfterLast('\\')
@@ -306,6 +349,11 @@ class PcBrowserView(
                     }
                     adapter.notifyDataSetChanged()
                     list.setSelection(0)
+                }
+            } catch (e: PcBlockedException) {
+                post {
+                    Toast.makeText(context, e.message ?: "Blocked by PC", Toast.LENGTH_LONG).show()
+                    onDisconnectPc()
                 }
             } catch (e: PcAuthException) {
                 post {
@@ -510,4 +558,14 @@ class PcBrowserView(
         setBackgroundResource(ripple.resourceId)
         setOnClickListener { action() }
     }
+
+    private fun labelPill(label: String, bgColor: Int, fgColor: Int, action: () -> Unit) =
+        text(12.5f).apply {
+            text = label
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fgColor)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = rounded(bgColor, 16)
+            setOnClickListener { action() }
+        }
 }

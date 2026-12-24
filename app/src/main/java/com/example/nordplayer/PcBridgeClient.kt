@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -19,27 +20,37 @@ import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PcAuthException(message: String) : RuntimeException(message)
+class PcBlockedException(message: String) : RuntimeException(message)
 
 data class PcPing(
     val ok: Boolean,
     val host: String = "",
     val version: String = "",
+    val mode: String = "",
     val pairRequired: Boolean = false,
-    val authenticated: Boolean = true,
-    val remoteUrl: String = ""
+    val authenticated: Boolean = false,
+    val sessionToken: String = "",
+    val disconnectedByPc: Boolean = false,
+    val blockedByPc: Boolean = false
 )
 
 data class DiscoveredPc(
     val host: String,
     val url: String,
-    val label: String = "Wi-Fi",
+    val label: String = "Same Wi-Fi",
     val quickId: String = ""
+)
+
+data class BlockedPc(
+    val url: String,
+    val host: String
 )
 
 data class PcRootItem(
@@ -66,18 +77,30 @@ data class PcEntry(
 data class PcListing(val path: String, val parent: String, val entries: List<PcEntry>)
 
 /**
- * Self-contained HTTP client for the Nord Player PC USB/LAN Bridge (`pc_bridge.py`).
- * Kept decoupled from playback UI so it can be reused in a standalone PC file manager app.
+ * Self-contained HTTP client for AnyVideo PC Bridge (USB, Same Wi-Fi, Different Wi-Fi).
+ * Pairing codes are never auto-filled or copied; active sessions use per-session tokens
+ * and can be disconnected or blocked from either PC or Android.
  */
 class PcBridgeClient(private val context: Context) {
     private val prefs = context.getSharedPreferences("pc_bridge", Context.MODE_PRIVATE)
+
+    val deviceId: String by lazy {
+        prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString("device_id", it).apply()
+        }
+    }
+
+    val deviceName: String
+        get() = listOfNotNull(Build.MANUFACTURER, Build.MODEL)
+            .joinToString(" ")
+            .trim()
+            .ifEmpty { "Android Phone" }
 
     var baseUrl: String
         get() = prefs.getString("base_url", DEFAULT_URL) ?: DEFAULT_URL
         set(value) {
             val cleaned = resolveTargetUrl(value)
             prefs.edit().putString("base_url", cleaned).apply()
-            rememberUrl(cleaned)
         }
 
     fun resolveTargetUrl(rawInput: String): String {
@@ -89,15 +112,7 @@ class PcBridgeClient(private val context: Context) {
             val prefix = primaryLocalSubnetPrefix()
             if (prefix != null) return "http://$prefix$lastOctet:8765"
         }
-        val ipOnly = s.substringBefore(':')
-        val ipParts = ipOnly.split('.')
-        val looksLikeIp = ipParts.size == 4 && ipParts.all { it.toIntOrNull() in 0..255 }
-        return when {
-            looksLikeIp && s.contains(':') -> "http://$s"
-            looksLikeIp -> "http://$s:8765"
-            s.contains(':') -> "http://$s"
-            else -> "https://$s"
-        }
+        return if (s.contains(':')) "http://$s" else "http://$s:8765"
     }
 
     private data class NetInfo(val ip: String, val broadcast: InetAddress?, val isTether: Boolean)
@@ -130,38 +145,96 @@ class PcBridgeClient(private val context: Context) {
         return ip.substringBeforeLast('.') + "."
     }
 
-    fun savedUrls(): List<String> {
-        val raw = prefs.getString("recent_urls", DEFAULT_URL) ?: DEFAULT_URL
-        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    fun getSessionToken(url: String = baseUrl): String =
+        prefs.getString("tok_${url.trim().trimEnd('/')}", "") ?: ""
+
+    fun setSessionToken(token: String, url: String = baseUrl) {
+        prefs.edit().putString("tok_${url.trim().trimEnd('/')}", token.trim()).apply()
     }
 
-    private fun rememberUrl(url: String) {
-        val next = (listOf(url) + savedUrls()).distinct().take(5)
-        prefs.edit().putString("recent_urls", next.joinToString("\n")).apply()
+    fun clearSessionToken(url: String = baseUrl) {
+        prefs.edit().remove("tok_${url.trim().trimEnd('/')}").apply()
     }
 
-    fun resetToUsbDefault() {
-        baseUrl = DEFAULT_URL
+    fun blockedPcs(): List<BlockedPc> {
+        val raw = prefs.getString("blocked_pcs", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val u = o.optString("url", "")
+                    val h = o.optString("host", "")
+                    if (u.isNotBlank()) add(BlockedPc(u, h.ifBlank { u }))
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
-    fun getPairCode(url: String = baseUrl): String =
-        prefs.getString("code_${url.trim().trimEnd('/')}", "") ?: ""
-
-    fun setPairCode(code: String, url: String = baseUrl) {
-        prefs.edit().putString("code_${url.trim().trimEnd('/')}", code.trim()).apply()
+    private fun saveBlockedPcs(list: List<BlockedPc>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(JSONObject().put("url", it.url).put("host", it.host))
+        }
+        prefs.edit().putString("blocked_pcs", arr.toString()).apply()
     }
 
-    fun clearPairCode(url: String = baseUrl) {
-        prefs.edit().remove("code_${url.trim().trimEnd('/')}").apply()
+    fun isPcBlocked(url: String, host: String = ""): Boolean {
+        val cleanUrl = url.trim().trimEnd('/')
+        val cleanHost = host.trim()
+        return blockedPcs().any {
+            it.url.equals(cleanUrl, ignoreCase = true) ||
+                (cleanHost.isNotEmpty() && it.host.equals(cleanHost, ignoreCase = true))
+        }
     }
 
-    fun pair(code: String): Pair<Boolean, String> {
+    fun blockPc(url: String = baseUrl, host: String = "") {
+        val cleanUrl = url.trim().trimEnd('/')
+        disconnect(cleanUrl)
+        val current = blockedPcs().toMutableList()
+        if (current.none { it.url.equals(cleanUrl, ignoreCase = true) }) {
+            current += BlockedPc(cleanUrl, host.ifBlank { cleanUrl })
+            saveBlockedPcs(current)
+        }
+    }
+
+    fun unblockPc(url: String) {
+        val cleanUrl = url.trim().trimEnd('/')
+        saveBlockedPcs(blockedPcs().filterNot { it.url.equals(cleanUrl, ignoreCase = true) })
+    }
+
+    fun disconnect(url: String = baseUrl) {
+        val cleanUrl = url.trim().trimEnd('/')
+        try {
+            val conn = openOn(cleanUrl, "/api/disconnect", "POST", 1500)
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(2)
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            conn.responseCode
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+        clearSessionToken(cleanUrl)
+    }
+
+    fun pair(code: String, targetUrl: String = baseUrl): Pair<Boolean, String> {
+        val clean = targetUrl.trim().trimEnd('/')
+        if (isPcBlocked(clean)) {
+            return false to "This PC is blocked on your phone. Unblock it in Connect to PC."
+        }
         return try {
             val cleaned = code.trim()
-            val json = postJson("/api/pair", JSONObject().put("code", cleaned))
+            val payload = JSONObject()
+                .put("code", cleaned)
+                .put("deviceId", deviceId)
+                .put("deviceName", deviceName)
+            val json = postJsonOn(clean, "/api/pair", payload)
             val ok = json.optBoolean("ok", false)
             if (ok) {
-                setPairCode(cleaned)
+                val tok = json.optString("sessionToken", "")
+                if (tok.isNotEmpty()) setSessionToken(tok, clean)
                 true to json.optString("host", "PC")
             } else {
                 false to json.optString("error", "Wrong pairing code")
@@ -171,13 +244,9 @@ class PcBridgeClient(private val context: Context) {
         }
     }
 
-    /**
-     * Connects using ONLY the 6-digit pairing code (no PC # or IP needed):
-     * scans USB + Wi-Fi PCs and pairs against whichever PC accepts the code.
-     */
-    fun connectWithCodeOnly(code: String, knownLan: List<DiscoveredPc> = emptyList()): Pair<Boolean, String> {
+    fun connectWithManualCode(code: String, knownLan: List<DiscoveredPc> = emptyList()): Pair<Boolean, String> {
         val cleaned = code.trim()
-        if (cleaned.isEmpty()) return false to "Enter the 6-digit code"
+        if (cleaned.isEmpty()) return false to "Type the 6-digit code shown on your PC"
 
         val candidates = linkedSetOf<String>()
         if (baseUrl.isNotBlank()) candidates += baseUrl
@@ -187,19 +256,26 @@ class PcBridgeClient(private val context: Context) {
 
         var reachableCount = 0
         for (url in candidates) {
-            val p = pingUrl(url, 600)
+            if (isPcBlocked(url)) continue
+            val p = pingUrl(url, 650)
+            if (p.blockedByPc) return false to "This phone is blocked by ${p.host.ifEmpty { "PC" }}"
             if (!p.ok) continue
+            if (isPcBlocked(url, p.host)) continue
             reachableCount++
             baseUrl = url
             if (!p.pairRequired || p.authenticated) {
-                setPairCode(cleaned, url)
                 return true to p.host.ifEmpty { "PC" }
             }
-            val (ok, hostOrErr) = pair(cleaned)
+            val (ok, hostOrErr) = pair(cleaned, url)
             if (ok) return true to hostOrErr
+            if (hostOrErr.contains("Too many wrong codes", ignoreCase = true) ||
+                hostOrErr.contains("blocked", ignoreCase = true)
+            ) {
+                return false to hostOrErr
+            }
         }
         return if (reachableCount == 0) {
-            false to "No PC found on your Wi-Fi or USB. Make sure AnyVideo PC Bridge is running on your PC."
+            false to "PC app is not running — open AnyVideo PC Bridge on your PC."
         } else {
             false to "Wrong pairing code — try again"
         }
@@ -209,7 +285,6 @@ class PcBridgeClient(private val context: Context) {
         val found = ConcurrentHashMap<String, DiscoveredPc>()
         val ifaces = activeLanInterfaces()
 
-        // 1. Fast UDP broadcast across both 255.255.255.255 and each subnet broadcast
         try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
@@ -245,13 +320,15 @@ class PcBridgeClient(private val context: Context) {
                         }
                         ips.firstOrNull()?.let { ip ->
                             val url = "http://$ip:$port"
-                            val quick = ip.substringAfterLast('.')
-                            val label = if (ifaces.any { it.isTether && it.ip.substringBeforeLast('.') == ip.substringBeforeLast('.') }) {
-                                "USB Tethering"
-                            } else {
-                                "Same Wi-Fi"
+                            if (!isPcBlocked(url, host)) {
+                                val quick = ip.substringAfterLast('.')
+                                val label = if (ifaces.any { it.isTether && it.ip.substringBeforeLast('.') == ip.substringBeforeLast('.') }) {
+                                    "USB Tethering"
+                                } else {
+                                    "Same Wi-Fi"
+                                }
+                                found[url] = DiscoveredPc(host, url, label, quick)
                             }
-                            found[url] = DiscoveredPc(host, url, label, quick)
                         }
                     } catch (_: Exception) {
                         break
@@ -261,7 +338,6 @@ class PcBridgeClient(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        // 2. Fallback /24 subnet HTTP probe if UDP broadcast was blocked by router
         if (found.isEmpty() && ifaces.isNotEmpty()) {
             val pool = Executors.newFixedThreadPool(24)
             for (iface in ifaces.take(2)) {
@@ -273,15 +349,14 @@ class PcBridgeClient(private val context: Context) {
                     pool.submit {
                         val candidateIp = "$prefix$last"
                         val url = "http://$candidateIp:8765"
+                        if (isPcBlocked(url)) return@submit
                         try {
-                            val conn = URL("$url/api/ping").openConnection() as HttpURLConnection
-                            conn.connectTimeout = 220
-                            conn.readTimeout = 280
+                            val conn = openOn(url, "/api/ping", "GET", 250)
                             if (conn.responseCode == 200) {
                                 val body = conn.inputStream.bufferedReader().readText()
                                 val j = JSONObject(body)
-                                if (j.optBoolean("ok", false)) {
-                                    val host = j.optString("host", candidateIp)
+                                val host = j.optString("host", candidateIp)
+                                if (j.optBoolean("ok", false) && !isPcBlocked(url, host)) {
                                     found[url] = DiscoveredPc(host, url, kindLabel, last.toString())
                                 }
                             }
@@ -305,8 +380,8 @@ class PcBridgeClient(private val context: Context) {
         val conn = open("/api/speedtest?mb=$mb", "GET", 15_000)
         try {
             val code = conn.responseCode
-            if (code == 401) throw PcAuthException("Pairing code required")
-            if (code !in 200..299) throw RuntimeException(readError(conn))
+            checkAuthOrBlocked(code, readErrorBody(conn))
+            if (code !in 200..299) throw RuntimeException(parseError(readErrorBody(conn), code))
             val buf = ByteArray(512 * 1024)
             var bytes = 0L
             val t0 = System.nanoTime()
@@ -325,41 +400,55 @@ class PcBridgeClient(private val context: Context) {
     }
 
     fun fileStreamUrl(path: String): Uri {
-        val code = getPairCode()
-        val extra = if (code.isNotEmpty()) "&code=${enc(code)}" else ""
+        val tok = getSessionToken()
+        val extra = buildString {
+            if (tok.isNotEmpty()) append("&token=${enc(tok)}")
+            append("&deviceId=${enc(deviceId)}")
+        }
         return Uri.parse("$baseUrl/api/file?path=${enc(path)}$extra")
     }
 
     fun ping(timeoutMs: Int = 900): PcPing = pingUrl(baseUrl, timeoutMs)
 
-    fun pingUrl(targetUrl: String, timeoutMs: Int = 900): PcPing = try {
+    fun pingUrl(targetUrl: String, timeoutMs: Int = 900): PcPing {
         val clean = targetUrl.trimEnd('/')
-        val conn = URL("$clean/api/ping").openConnection() as HttpURLConnection
-        conn.requestMethod = "GET"
-        conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs
-        val code = getPairCode(clean)
-        if (code.isNotEmpty()) conn.setRequestProperty("X-AnyVideo-Code", code)
-        try {
-            val status = conn.responseCode
-            val body = (if (status in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.readText().orEmpty()
-            if (status !in 200..299) PcPing(false) else {
-                val json = JSONObject(body)
-                PcPing(
-                    ok = json.optBoolean("ok", false),
-                    host = json.optString("host", "PC"),
-                    version = json.optString("version", ""),
-                    pairRequired = json.optBoolean("pairRequired", false),
-                    authenticated = json.optBoolean("authenticated", true),
-                    remoteUrl = json.optString("remoteUrl", "")
-                )
+        if (isPcBlocked(clean)) return PcPing(ok = false, blockedByPc = true)
+        return try {
+            val conn = openOn(clean, "/api/ping", "GET", timeoutMs)
+            try {
+                val status = conn.responseCode
+                val body = (if (status in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.readText().orEmpty()
+                val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                if (status == 403 && json.optBoolean("blocked", false)) {
+                    clearSessionToken(clean)
+                    return PcPing(ok = false, blockedByPc = true)
+                }
+                if ((status == 403 || status == 401) && json.optBoolean("disconnected", false)) {
+                    clearSessionToken(clean)
+                    return PcPing(ok = false, disconnectedByPc = true)
+                }
+                if (status !in 200..299) {
+                    PcPing(false)
+                } else {
+                    val tok = json.optString("sessionToken", "")
+                    if (tok.isNotEmpty()) setSessionToken(tok, clean)
+                    PcPing(
+                        ok = json.optBoolean("ok", false),
+                        host = json.optString("host", "PC"),
+                        version = json.optString("version", ""),
+                        mode = json.optString("mode", ""),
+                        pairRequired = json.optBoolean("pairRequired", false),
+                        authenticated = json.optBoolean("authenticated", false),
+                        sessionToken = tok
+                    )
+                }
+            } finally {
+                conn.disconnect()
             }
-        } finally {
-            conn.disconnect()
+        } catch (_: Exception) {
+            PcPing(false)
         }
-    } catch (_: Exception) {
-        PcPing(false)
     }
 
     fun roots(): PcRoots {
@@ -409,19 +498,20 @@ class PcBridgeClient(private val context: Context) {
     }
 
     fun mkdir(parentPath: String, name: String) {
-        postJson("/api/mkdir", JSONObject().put("path", parentPath).put("name", name))
+        postJsonOn(baseUrl, "/api/mkdir", JSONObject().put("path", parentPath).put("name", name))
     }
 
     fun rename(path: String, newName: String) {
-        postJson("/api/rename", JSONObject().put("path", path).put("newName", newName))
+        postJsonOn(baseUrl, "/api/rename", JSONObject().put("path", path).put("newName", newName))
     }
 
     fun delete(path: String) {
         val conn = open("/api/delete?path=${enc(path)}", "DELETE", 10_000)
         try {
             val code = conn.responseCode
-            if (code == 401) throw PcAuthException("Pairing code required")
-            if (code !in 200..299) throw RuntimeException(readError(conn))
+            val err = if (code !in 200..299) readErrorBody(conn) else ""
+            checkAuthOrBlocked(code, err)
+            if (code !in 200..299) throw RuntimeException(parseError(err, code))
         } finally {
             conn.disconnect()
         }
@@ -435,8 +525,11 @@ class PcBridgeClient(private val context: Context) {
         val conn = open("/api/file?path=${enc(entry.path)}", "GET", 15_000)
         try {
             val code = conn.responseCode
-            if (code == 401) throw PcAuthException("Pairing code required")
-            if (code !in 200..299) throw RuntimeException(readError(conn))
+            if (code !in 200..299) {
+                val err = readErrorBody(conn)
+                checkAuthOrBlocked(code, err)
+                throw RuntimeException(parseError(err, code))
+            }
             val total = conn.contentLengthLong.takeIf { it > 0 } ?: entry.size
             val resolver = context.contentResolver
             if (Build.VERSION.SDK_INT >= 29) {
@@ -525,7 +618,7 @@ class PcBridgeClient(private val context: Context) {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.readText().orEmpty()
-            if (code == 401) throw PcAuthException(parseError(body, code))
+            checkAuthOrBlocked(code, body)
             if (code !in 200..299) throw RuntimeException(parseError(body, code))
             return JSONObject(body).optString("name", fileName)
         } finally {
@@ -558,18 +651,34 @@ class PcBridgeClient(private val context: Context) {
         onProgress(done, total)
     }
 
-    private fun open(pathAndQuery: String, method: String, timeoutMs: Int): HttpURLConnection {
-        val conn = URL("$baseUrl$pathAndQuery").openConnection() as HttpURLConnection
+    private fun open(pathAndQuery: String, method: String, timeoutMs: Int): HttpURLConnection =
+        openOn(baseUrl, pathAndQuery, method, timeoutMs)
+
+    private fun openOn(targetUrl: String, pathAndQuery: String, method: String, timeoutMs: Int): HttpURLConnection {
+        val clean = targetUrl.trimEnd('/')
+        val conn = URL("$clean$pathAndQuery").openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs.coerceAtLeast(30_000).let {
-            if (pathAndQuery.startsWith("/api/ping")) timeoutMs else it
-        }
-        val code = getPairCode()
-        if (code.isNotEmpty()) {
-            conn.setRequestProperty("X-AnyVideo-Code", code)
+        conn.readTimeout = if (pathAndQuery.startsWith("/api/ping")) timeoutMs else timeoutMs.coerceAtLeast(30_000)
+        conn.setRequestProperty("X-AnyVideo-Device-Id", deviceId)
+        conn.setRequestProperty("X-AnyVideo-Device-Name", deviceName)
+        val tok = getSessionToken(clean)
+        if (tok.isNotEmpty()) {
+            conn.setRequestProperty("X-AnyVideo-Session", tok)
         }
         return conn
+    }
+
+    private fun checkAuthOrBlocked(code: Int, body: String) {
+        val j = try { JSONObject(body) } catch (_: Exception) { null }
+        if (code == 403 && j?.optBoolean("blocked", false) == true) {
+            clearSessionToken()
+            throw PcBlockedException(j.optString("error", "This device is blocked by the PC."))
+        }
+        if (code == 401) {
+            clearSessionToken()
+            throw PcAuthException(j?.optString("error", "Pairing code required") ?: "Pairing code required")
+        }
     }
 
     private fun getJson(pathAndQuery: String, timeoutMs: Int): JSONObject {
@@ -578,7 +687,7 @@ class PcBridgeClient(private val context: Context) {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.readText().orEmpty()
-            if (code == 401) throw PcAuthException(parseError(body, code))
+            checkAuthOrBlocked(code, body)
             if (code !in 200..299) throw RuntimeException(parseError(body, code))
             return JSONObject(body)
         } finally {
@@ -586,9 +695,9 @@ class PcBridgeClient(private val context: Context) {
         }
     }
 
-    private fun postJson(pathAndQuery: String, payload: JSONObject): JSONObject {
+    private fun postJsonOn(targetUrl: String, pathAndQuery: String, payload: JSONObject): JSONObject {
         val bytes = payload.toString().toByteArray(Charsets.UTF_8)
-        val conn = open(pathAndQuery, "POST", 10_000)
+        val conn = openOn(targetUrl, pathAndQuery, "POST", 10_000)
         try {
             conn.doOutput = true
             conn.setFixedLengthStreamingMode(bytes.size)
@@ -597,7 +706,9 @@ class PcBridgeClient(private val context: Context) {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.readText().orEmpty()
-            if (code == 401) throw PcAuthException(parseError(body, code))
+            if (pathAndQuery != "/api/pair") {
+                checkAuthOrBlocked(code, body)
+            }
             if (code !in 200..299) throw RuntimeException(parseError(body, code))
             return JSONObject(body)
         } finally {
@@ -605,10 +716,8 @@ class PcBridgeClient(private val context: Context) {
         }
     }
 
-    private fun readError(conn: HttpURLConnection): String {
-        val body = conn.errorStream?.bufferedReader()?.readText().orEmpty()
-        return parseError(body, conn.responseCode)
-    }
+    private fun readErrorBody(conn: HttpURLConnection): String =
+        conn.errorStream?.bufferedReader()?.readText().orEmpty()
 
     private fun parseError(body: String, code: Int): String = try {
         JSONObject(body).optString("error").takeIf { it.isNotBlank() } ?: "HTTP $code"

@@ -97,6 +97,7 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
+import androidx.media3.ui.SubtitleView
 import java.nio.ByteBuffer
 import java.util.ArrayList
 import java.util.Locale
@@ -113,7 +114,6 @@ private val ACCENT = Color.rgb(255, 179, 0)
 class MainActivity : ComponentActivity() {
     private lateinit var player: ExoPlayer
     private lateinit var view: PlayerView
-    private lateinit var glToneMapView: HdrToneMapView
     private lateinit var audio: AudioManager
     private lateinit var topBar: LinearLayout
     private lateinit var titleText: TextView
@@ -134,10 +134,22 @@ class MainActivity : ComponentActivity() {
                     val res = pcClient.ping(900)
                     runOnUiThread {
                         if (isDestroyed) return@runOnUiThread
-                        pcConnected = res.ok
-                        pcAuthenticated = !res.pairRequired || res.authenticated
-                        pcHostName = res.host
-                        library.setPcConnected(res.ok, res.host)
+                        if (res.blockedByPc || res.disconnectedByPc) {
+                            pcConnected = false
+                            pcAuthenticated = false
+                            library.setPcConnected(false)
+                            if (pcBrowser.visibility == View.VISIBLE) {
+                                handlePcSessionEnded(
+                                    if (res.blockedByPc) "This phone is blocked by PC"
+                                    else "Disconnected by PC"
+                                )
+                            }
+                        } else {
+                            pcConnected = res.ok
+                            pcAuthenticated = !res.pairRequired || res.authenticated
+                            pcHostName = res.host
+                            library.setPcConnected(res.ok, res.host)
+                        }
                     }
                 }
             }
@@ -244,6 +256,8 @@ class MainActivity : ComponentActivity() {
     private val hideUnlockChip = Runnable { unlockChip.visibility = View.GONE }
     private var hdrAvailable = false
     private var hdrModeEnabled = true
+    private var configuredCodecHdr: Boolean? = null
+    private val displaySupportsHdr: Boolean by lazy { checkDisplaySupportsHdr() }
     private var streamDetectedHdr: String? = null
     private var streamHdrInfo: HdrBitstreamInfo? = null
     private var videoRendererRef: HdrVideoRenderer? = null
@@ -289,6 +303,20 @@ class MainActivity : ComponentActivity() {
                 return
             }
             super.handleMessage(messageType, message)
+        }
+
+        override fun onOutputFormatChanged(
+            format: androidx.media3.common.Format,
+            outputMediaFormat: MediaFormat?
+        ) {
+            super.onOutputFormatChanged(format, outputMediaFormat)
+            val ct = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_TRANSFER) == true)
+                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER).toString() else "none"
+            val cs = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_STANDARD) == true)
+                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD).toString() else "none"
+            val cr = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_RANGE) == true)
+                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE).toString() else "none"
+            Log.i(TAG, "codec outputFormat transfer=$ct standard=$cs range=$cr configuredHdr=$configuredCodecHdr")
         }
 
         override fun renderOutputBufferV21(
@@ -349,17 +377,22 @@ class MainActivity : ComponentActivity() {
             val isVideo = config.format.sampleMimeType?.startsWith("video/") == true
             if (isVideo) {
                 val mf = config.mediaFormat
-                // Scan csd-0/1/2 directly so HDR10/HLG + SEI metadata survive Media3 clearing Format.initializationData
-                val csdBuffers = buildList {
-                    for (k in listOf("csd-0", "csd-1", "csd-2")) {
-                        if (mf.containsKey(k)) {
-                            val bb = mf.getByteBuffer(k)?.duplicate() ?: continue
-                            val bytes = ByteArray(bb.remaining())
-                            bb.get(bytes)
-                            add(bytes)
+                val cTransfer = config.format.colorInfo?.colorTransfer
+                val explicitSdr = cTransfer == C.COLOR_TRANSFER_SDR || cTransfer == C.COLOR_TRANSFER_GAMMA_2_2
+                val isHevc = config.format.sampleMimeType.equals("video/hevc", ignoreCase = true)
+                // Scan csd-0/1/2 only for HEVC streams without an explicit SDR transfer tag
+                val csdBuffers = if (isHevc && !explicitSdr) {
+                    buildList {
+                        for (k in listOf("csd-0", "csd-1", "csd-2")) {
+                            if (mf.containsKey(k)) {
+                                val bb = mf.getByteBuffer(k)?.duplicate() ?: continue
+                                val bytes = ByteArray(bb.remaining())
+                                bb.get(bytes)
+                                add(bytes)
+                            }
                         }
                     }
-                }
+                } else emptyList()
                 if (csdBuffers.isNotEmpty()) {
                     val info = extractHdrInfoFromHevcInitData(csdBuffers)
                     if (info != null) {
@@ -401,9 +434,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever MKV container lacked Colour tags.
-                // Keep MediaCodec outputting full HDR PQ/HLG; SDR mode switches output surface to our OpenGL BT.2390
-                // shader (HdrToneMapView) cleanly without tearing down MediaCodec or causing display glitches.
+                // Inject BT.2020 + ST2084/HLG + CTA-861.3 SEI metadata whenever container lacked Colour tags,
+                // and request hardware SDR tone-mapping via KEY_COLOR_TRANSFER_REQUEST on API 31+ when SDR mode is active.
                 val hdrInfo = streamHdrInfo
                 if (config.format.colorInfo == null && hdrInfo != null) {
                     mf.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
@@ -416,6 +448,18 @@ class MainActivity : ComponentActivity() {
                         mf.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(bytes))
                     }
                 }
+                val streamIsHdr = streamDetectedHdr != null ||
+                    cTransfer == C.COLOR_TRANSFER_ST2084 ||
+                    cTransfer == C.COLOR_TRANSFER_HLG ||
+                    (config.format.sampleMimeType == "video/dolby-vision" && !codecSupportsDv)
+                val wantHdr = streamIsHdr && displaySupportsHdr && hdrModeEnabled
+                configuredCodecHdr = if (streamIsHdr) wantHdr else false
+                if (Build.VERSION.SDK_INT >= 31 && streamIsHdr && !wantHdr) {
+                    mf.setInteger(
+                        MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                    )
+                }
                 if (hdrTimingPending) {
                     hdrStageConfigMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
                     Log.i(TAG, "hdr stage codecConfigure=${hdrStageConfigMs}ms")
@@ -426,8 +470,8 @@ class MainActivity : ComponentActivity() {
                 Log.i(
                     TAG,
                     "codec configure ${config.codecInfo.name} mime=${config.format.sampleMimeType} " +
-                        "hdrMode=$hdrModeEnabled transferReq=$req colorInfo=${config.format.colorInfo} " +
-                        "staticSei=${hdrInfo?.summary ?: "none"} format=$mf"
+                        "streamHdr=$streamIsHdr wantHdr=$wantHdr transferReq=$req colorInfo=${config.format.colorInfo} " +
+                        "staticSei=${hdrInfo?.summary ?: "none"}"
                 )
             }
             baseCodecFactory.createAdapter(config)
@@ -506,9 +550,6 @@ class MainActivity : ComponentActivity() {
         view.setBackgroundColor(Color.BLACK)
         view.player = player
         view.visibility = View.GONE
-        glToneMapView = HdrToneMapView(this).apply { visibility = View.GONE }
-        view.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame)
-            ?.addView(glToneMapView, FrameLayout.LayoutParams(-1, -1))
         view.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
                 outline.setRoundRect(0, 0, v.width, v.height, miniCornerRadius)
@@ -656,10 +697,23 @@ class MainActivity : ComponentActivity() {
             },
             onPickUploadFile = { uploadPicker.launch(arrayOf("*/*")) },
             onSwitchPc = { showPcConnectUi() },
+            onDisconnectPc = {
+                val url = pcClient.baseUrl
+                thread { pcClient.disconnect(url) }
+                handlePcSessionEnded("Disconnected from PC")
+            },
+            onBlockPc = { host ->
+                val url = pcClient.baseUrl
+                thread { pcClient.blockPc(url, host) }
+                handlePcSessionEnded("Blocked $host")
+            },
             onAuthRequired = {
                 pcAuthenticated = false
-                pcClient.clearPairCode()
+                pcClient.clearSessionToken()
                 promptPairingCode(pcHostName.ifEmpty { "PC" })
+            },
+            onBrowsingFolder = {
+                lastBrowserWasPc = true
             },
             onClose = {
                 lastBrowserWasPc = false
@@ -857,6 +911,7 @@ class MainActivity : ComponentActivity() {
                     if (statsPanel.visibility == View.VISIBLE) resizeStatsPanel()
                     if (mini && !miniAnimating) placeMini()
                     if (!mini && !isInPictureInPictureMode && current != null) applyFitMode(false)
+                    else updateSubtitleLayoutForVideoScale()
                     if (current != null) updatePip()
                 }
             }
@@ -892,6 +947,7 @@ class MainActivity : ComponentActivity() {
         syncBackCallbacks()
         startPcPollIfNeeded()
         updateKeepScreenOn()
+        syncHdrDisplayState()
     }
 
     private fun syncBackCallbacks() {
@@ -1013,14 +1069,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateAudioOnlyUi() {
-        val showCard = isAudioOnlyItem && current != null && !mini && !isInPictureInPictureMode
-        audioCard.visibility = if (showCard) View.VISIBLE else View.GONE
+        // Keep center screen clean during audio playback (title stays in topBar, specs in Stats)
+        audioCard.visibility = View.GONE
         fitBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         hdrBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
-        if (isAudioOnlyItem) {
-            if (audioCardMeta.text.isNullOrBlank()) audioCardMeta.text = "♫  Audio"
-            if (quality.text == "--") quality.text = "AUDIO"
+        if (isAudioOnlyItem && quality.text == "--") {
+            quality.text = "AUDIO"
         }
+        syncHdrDisplayState()
     }
 
     private fun showLibrary() {
@@ -1028,6 +1084,7 @@ class MainActivity : ComponentActivity() {
         lastMediaSource = null
         streamDetectedHdr = null
         streamHdrInfo = null
+        configuredCodecHdr = null
         hdrTimingPending = false
         hdrAvailable = false
         manualOrientation = null
@@ -1061,15 +1118,7 @@ class MainActivity : ComponentActivity() {
         stylePill(statsBtn, false)
         hud.removeCallbacks(hideHud)
         hud.visibility = View.GONE
-        if (glToneMapView.visibility != View.GONE) {
-            glToneMapView.visibility = View.GONE
-            (view.videoSurfaceView as? android.view.SurfaceView)?.let { sv ->
-                sv.visibility = View.VISIBLE
-                player.setVideoSurfaceView(sv)
-            }
-        } else {
-            (view.videoSurfaceView as? android.view.SurfaceView)?.visibility = View.VISIBLE
-        }
+        syncHdrDisplayState()
         player.stop()
         player.clearMediaItems()
         // Fully stop background service when user explicitly closes playback
@@ -1107,6 +1156,7 @@ class MainActivity : ComponentActivity() {
                     if (mini && !miniAnimating) placeMini()
                 }
                 refreshQualityBadge(videoSize.width, videoSize.height)
+                updateSubtitleLayoutForVideoScale()
                 updatePip()
             }
 
@@ -1761,6 +1811,7 @@ class MainActivity : ComponentActivity() {
         dolbyWarnedUri = null
         resetBrightnessToSystem()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        syncHdrDisplayState()
         startPcPollIfNeeded()
         if (!lastBrowserWasPc) library.refresh(hasVideoAccess(), hasAudioAccess())
     }
@@ -1921,6 +1972,7 @@ class MainActivity : ComponentActivity() {
         fitMode = FitMode.FIT
         pinchScale = 1f
         applyFitMode(false)
+        syncHdrDisplayState()
         backToLibrary.isEnabled = false
         screenLocked = false
         unlockChip.removeCallbacks(hideUnlockChip)
@@ -2052,6 +2104,8 @@ class MainActivity : ComponentActivity() {
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
+                    syncHdrDisplayState()
+                    updateSubtitleLayoutForVideoScale()
                     updatePip()
                 }
             })
@@ -2082,15 +2136,7 @@ class MainActivity : ComponentActivity() {
         stylePill(statsBtn, false)
         hud.visibility = View.GONE
         audioCard.visibility = View.GONE
-        if (glToneMapView.visibility != View.GONE) {
-            glToneMapView.visibility = View.GONE
-            (view.videoSurfaceView as? android.view.SurfaceView)?.let { sv ->
-                sv.visibility = View.VISIBLE
-                player.setVideoSurfaceView(sv)
-            }
-        } else {
-            (view.videoSurfaceView as? android.view.SurfaceView)?.visibility = View.VISIBLE
-        }
+        syncHdrDisplayState()
         view.requestLayout()
     }
 
@@ -2153,7 +2199,8 @@ class MainActivity : ComponentActivity() {
                 view.useController = true
                 enforceZOrder()
                 syncBackCallbacks()
-                applyOutputSurfaceMode()
+                syncHdrDisplayState()
+                updateSubtitleLayoutForVideoScale()
                 updatePip()
             }
         }
@@ -2169,7 +2216,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         audioOnly = false
         showVideo(true)
-        applyOutputSurfaceMode()
+        syncHdrDisplayState()
         if (current != null) view.visibility = View.VISIBLE
         updateKeepScreenOn()
         if (statsPanel.visibility == View.VISIBLE) {
@@ -2182,82 +2229,79 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun checkDisplaySupportsHdr(): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return false
+        return try {
+            val d = if (Build.VERSION.SDK_INT >= 30) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            d?.hdrCapabilities?.supportedHdrTypes?.isNotEmpty() == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun refreshHdrState() {
         if (current == null) {
             hdrAvailable = false
             stats.bitstreamHdr = null
-            stats.windowHdrMode = false
-            applyWindowHdr(false)
-            hdrBtn.text = "SDR"
-            hdrBtn.setTextColor(Color.WHITE)
-            hdrBtn.alpha = 0.4f
+            syncHdrDisplayState()
             return
         }
         val vf = player.videoFormat
         val cTransfer = vf?.colorInfo?.colorTransfer
-        val detectedHdr = when (cTransfer) {
-            C.COLOR_TRANSFER_ST2084 -> "HDR10"
-            C.COLOR_TRANSFER_HLG -> "HLG"
-            else -> vf?.initializationData?.let(::detectHdrFromHevcInitData) ?: streamDetectedHdr
+        val isHevc = vf?.sampleMimeType.equals("video/hevc", ignoreCase = true)
+        val detectedHdr = when {
+            cTransfer == C.COLOR_TRANSFER_ST2084 -> "HDR10"
+            cTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
+            cTransfer == C.COLOR_TRANSFER_SDR || cTransfer == C.COLOR_TRANSFER_GAMMA_2_2 -> null
+            isHevc -> vf?.initializationData?.let(::detectHdrFromHevcInitData) ?: streamDetectedHdr
+            else -> streamDetectedHdr
         }
-        if (detectedHdr != null) streamDetectedHdr = detectedHdr
+        if (detectedHdr != null) {
+            streamDetectedHdr = detectedHdr
+        } else if (cTransfer == C.COLOR_TRANSFER_SDR || cTransfer == C.COLOR_TRANSFER_GAMMA_2_2) {
+            streamDetectedHdr = null
+            streamHdrInfo = null
+        }
         hdrAvailable = detectedHdr != null
         stats.bitstreamHdr = detectedHdr
-        if (!hdrAvailable) {
-            // Keep hdrModeEnabled intact so HDR turns on automatically once videoFormat or csd-0 reports HDR10/HLG
-            applyWindowHdr(false)
+        syncHdrDisplayState()
+        Log.i(
+            TAG,
+            "hdr state available=$hdrAvailable displayHdr=$displaySupportsHdr " +
+                "detected=$detectedHdr mode=${if (hdrModeEnabled && displaySupportsHdr) "HDR" else "SDR"}"
+        )
+    }
+
+    /**
+     * Rewritten zero-copy Media3 SurfaceView HDR/SDR pipeline:
+     * - HDR ON (hdrAvailable && displaySupportsHdr && hdrModeEnabled): Window COLOR_MODE_HDR (headroom 0f) + native 10-bit PQ/HLG output.
+     * - SDR ON: Window COLOR_MODE_DEFAULT (headroom 1f) + MediaFormat KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO via decoder-only restart.
+     */
+    private fun syncHdrDisplayState() {
+        val effectiveHdr = hdrAvailable && displaySupportsHdr
+        val playbackVisible = current != null && !isAudioOnlyItem && !audioOnly && !mini && !isInPictureInPictureMode
+        val hdrActive = playbackVisible && effectiveHdr && hdrModeEnabled
+
+        applyWindowHdr(hdrActive)
+        stats.windowHdrMode = hdrActive
+
+        if (current == null || !effectiveHdr) {
             hdrBtn.text = "SDR"
             stylePill(hdrBtn, false)
             hdrBtn.alpha = 0.4f
         } else {
-            applyWindowHdr(hdrModeEnabled)
             hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
             stylePill(hdrBtn, hdrModeEnabled)
             hdrBtn.alpha = 1f
         }
-        stats.windowHdrMode = hdrAvailable && hdrModeEnabled
-        applyOutputSurfaceMode()
-        Log.i(TAG, "hdr state available=$hdrAvailable detected=$detectedHdr mode=${if (hdrModeEnabled) "HDR" else "SDR"}")
-    }
 
-    private fun applyOutputSurfaceMode() {
-        val useGl = current != null && hdrAvailable && !hdrModeEnabled &&
-            !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
-        val sv = view.videoSurfaceView as? android.view.SurfaceView
-        if (useGl) {
-            glToneMapView.setIsHlg(streamDetectedHdr == "HLG")
-            if (glToneMapView.visibility != View.VISIBLE) {
-                glToneMapView.visibility = View.VISIBLE
-            }
-            glToneMapView.withDecoderSurface { surface ->
-                if (!isDestroyed && current != null && hdrAvailable && !hdrModeEnabled &&
-                    !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
-                ) {
-                    player.setVideoSurface(surface)
-                    if (sv != null && sv.visibility != View.GONE) {
-                        sv.visibility = View.GONE
-                    }
-                    if (!player.isPlaying && player.playbackState == Player.STATE_READY) {
-                        player.seekTo(player.currentPosition)
-                    }
-                    Log.i(TAG, "sdr gl tone-map surface active (BT.2390) sv=GONE")
-                }
-            }
-        } else {
-            if (glToneMapView.visibility != View.GONE) {
-                glToneMapView.visibility = View.GONE
-            }
-            if (sv != null) {
-                if (sv.visibility != View.VISIBLE) sv.visibility = View.VISIBLE
-                player.setVideoSurfaceView(sv)
-                if (!player.isPlaying && player.playbackState == Player.STATE_READY) {
-                    sv.post {
-                        if (!isDestroyed && current != null && (hdrModeEnabled || !hdrAvailable)) {
-                            player.seekTo(player.currentPosition)
-                        }
-                    }
-                }
-            }
+        (view.videoSurfaceView as? android.view.SurfaceView)?.let { sv ->
+            if (sv.visibility != View.VISIBLE) sv.visibility = View.VISIBLE
+            player.setVideoSurfaceView(sv)
+        }
+
+        if (playbackVisible && effectiveHdr && configuredCodecHdr != null && configuredCodecHdr != hdrModeEnabled) {
+            reconfigureVideoForHdrMode()
         }
     }
 
@@ -2301,15 +2345,13 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "This video is SDR only", Toast.LENGTH_SHORT).show()
             return
         }
-        val t0 = SystemClock.elapsedRealtime()
+        if (!displaySupportsHdr) {
+            Toast.makeText(this, "This screen supports SDR only", Toast.LENGTH_SHORT).show()
+            return
+        }
         hdrModeEnabled = !hdrModeEnabled
-        applyWindowHdr(hdrModeEnabled)
-        stats.windowHdrMode = hdrModeEnabled
-        hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
-        stylePill(hdrBtn, hdrModeEnabled)
-        applyOutputSurfaceMode()
-        Log.i(TAG, "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} glSwap=${SystemClock.elapsedRealtime() - t0}ms")
-        showHud(if (hdrModeEnabled) "HDR mode ON" else "SDR tone-map ON")
+        syncHdrDisplayState()
+        showHud(if (hdrModeEnabled) "HDR mode ON" else "SDR mode ON")
     }
 
     private fun reconfigureVideoForHdrMode() {
@@ -2321,6 +2363,8 @@ class MainActivity : ComponentActivity() {
         val pos = player.currentPosition.coerceAtLeast(0L)
         val vr = videoRendererRef
         if (vr != null && player.playbackState != Player.STATE_IDLE && lastMediaSource != null) {
+            // Update expected target immediately so intermediate state callbacks do not queue a duplicate restart
+            configuredCodecHdr = hdrModeEnabled && displaySupportsHdr
             // Decoder-only restart: release only the video MediaCodec and seek within existing RAM/back-buffer
             // without tearing down ExoPlayer, the HTTP/File source, or the 300 MB LoadControl buffer.
             player.createMessage(vr)
@@ -2454,6 +2498,45 @@ class MainActivity : ComponentActivity() {
                 if (showNotice) showHud("Original (1:1 pixels)")
             }
         }
+        updateSubtitleLayoutForVideoScale()
+    }
+
+    private fun updateSubtitleLayoutForVideoScale() {
+        val sub = view.subtitleView ?: return
+        if (mini || isInPictureInPictureMode || isAudioOnlyItem) {
+            sub.setPadding(0, 0, 0, 0)
+            sub.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION)
+            return
+        }
+        val cf = view.findViewById<View>(androidx.media3.ui.R.id.exo_content_frame) ?: return
+        val vw = view.width
+        val vh = view.height
+        if (vw <= 0 || vh <= 0 || cf.width <= 0 || cf.height <= 0) return
+
+        val sx = cf.scaleX.coerceAtLeast(0.1f)
+        val sy = cf.scaleY.coerceAtLeast(0.1f)
+        val dispW = cf.width * sx
+        val dispH = cf.height * sy
+
+        // exo_subtitles is a child of exo_content_frame, so when cf overflows the screen (Crop / Zoom > 1x),
+        // pad inward in cf's local coordinates to keep subtitles inside the visible screen area.
+        val overX = ((dispW - vw) / (2f * sx)).toInt().coerceIn(0, cf.width / 3)
+        val overY = ((dispH - vh) / (2f * sy)).toInt().coerceIn(0, cf.height / 3)
+        sub.setPadding(overX, overY, overX, overY)
+
+        // Counter-scale fractional text size because cf's transform scales SubtitleView visually by sy,
+        // keeping apparent subtitle size proportional within [0.70x, 1.35x] across 1:1 / Crop / Pinch-Zoom.
+        val vs = player.videoSize
+        val ar = if (vs.width > 0 && vs.height > 0) {
+            ((vs.width * vs.pixelWidthHeightRatio) / vs.height).coerceIn(0.25f, 4f)
+        } else {
+            (cf.width.toFloat() / cf.height.toFloat()).coerceIn(0.25f, 4f)
+        }
+        val fitH = minOf(vh.toFloat(), vw / ar).coerceAtLeast(1f)
+        val targetVisualScale = (dispH / fitH).coerceIn(0.70f, 1.35f)
+        val heightCompensation = (fitH / cf.height.toFloat()).coerceIn(0.5f, 1.6f)
+        val fractional = SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (targetVisualScale / sy) * heightCompensation
+        sub.setFractionalTextSize(fractional.coerceIn(0.025f, 0.09f))
     }
 
     private fun refreshQualityBadge(fallbackW: Int, fallbackH: Int) {
@@ -2579,7 +2662,22 @@ class MainActivity : ComponentActivity() {
         if (showNotice) showHud("Speed $text")
     }
 
-    private fun showPcBrowserUi() {
+    private fun handlePcSessionEnded(toastMsg: String) {
+        pcConnected = false
+        pcAuthenticated = false
+        pcHostName = ""
+        lastBrowserWasPc = false
+        library.setPcConnected(false)
+        pcBrowser.resetBrowserState()
+        pcBrowser.visibility = View.GONE
+        syncBackCallbacks()
+        if (current == null || mini) {
+            library.refresh(hasVideoAccess(), hasAudioAccess())
+        }
+        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showPcBrowserUi(resetToRoot: Boolean = false) {
         lastBrowserWasPc = true
         pcConnect.visibility = View.GONE
         pcBrowser.visibility = View.VISIBLE
@@ -2587,11 +2685,18 @@ class MainActivity : ComponentActivity() {
         pcBrowser.setBottomSpace(if (mini) dp(160) else 0)
         enforceZOrder()
         syncBackCallbacks()
-        pcBrowser.openRoot()
+        // Preserve the user's currently open PC folder instead of forcing back to root/original folder
+        if (resetToRoot || !pcBrowser.hasActiveStateFor(pcClient.baseUrl)) {
+            pcBrowser.openRoot()
+        }
     }
 
     private fun openPcBrowser() {
-        Toast.makeText(this, "Finding your PC…", Toast.LENGTH_SHORT).show()
+        if (pcConnected && pcAuthenticated) {
+            showPcBrowserUi(resetToRoot = false)
+            return
+        }
+        Toast.makeText(this, "Connecting to PC…", Toast.LENGTH_SHORT).show()
         thread {
             var targetUrl = pcClient.baseUrl
             var quick = pcClient.pingUrl(targetUrl, 700)
@@ -2604,7 +2709,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             var discovered = emptyList<DiscoveredPc>()
-            if (!quick.ok) {
+            if (!quick.ok && !quick.blockedByPc) {
                 discovered = pcClient.discoverLanLaptops(1200)
                 if (discovered.size == 1) {
                     val only = discovered[0]
@@ -2623,9 +2728,20 @@ class MainActivity : ComponentActivity() {
                 pcHostName = quick.host
                 library.setPcConnected(quick.ok, quick.host)
                 when {
-                    quick.ok && pcAuthenticated -> showPcBrowserUi()
+                    quick.blockedByPc -> {
+                        Toast.makeText(this, "This phone is blocked by PC", Toast.LENGTH_LONG).show()
+                        showPcConnectUi(discovered)
+                    }
+                    quick.ok && pcAuthenticated -> showPcBrowserUi(resetToRoot = false)
                     quick.ok -> promptPairingCode(quick.host.ifEmpty { "PC" })
-                    else -> showPcConnectUi(discovered)
+                    else -> {
+                        Toast.makeText(
+                            this,
+                            "PC app is not running — open AnyVideo PC Bridge on your PC",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        showPcConnectUi(discovered)
+                    }
                 }
             }
         }
@@ -2647,7 +2763,7 @@ class MainActivity : ComponentActivity() {
         }
         val pairDlg = android.app.AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Pair with $host")
-            .setMessage("Enter the 6-digit pairing code shown by AnyVideo PC Bridge on $host (no retry limit):")
+            .setMessage("Enter the 6-digit pairing code shown by AnyVideo PC Bridge on $host:")
             .setView(box)
             .setPositiveButton("Pair", null)
             .setNegativeButton("Cancel", null)
@@ -2750,6 +2866,7 @@ class MainActivity : ComponentActivity() {
         quality.text = "--"
         streamDetectedHdr = null
         streamHdrInfo = null
+        configuredCodecHdr = null
         hdrTimingPending = false
         hdrAvailable = false
         hdrModeEnabled = true
@@ -2767,7 +2884,7 @@ class MainActivity : ComponentActivity() {
         isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
         audioCardMeta.text = "♫  Audio"
         updateAudioOnlyUi()
-        applyOutputSurfaceMode()
+        syncHdrDisplayState()
         val srcLabel = when {
             isRemote && uri.host == "127.0.0.1" -> "PC USB Bridge (${pcHostName.ifEmpty { "USB" }})"
             isRemote -> "PC Network (${uri.host ?: "HTTP"})"

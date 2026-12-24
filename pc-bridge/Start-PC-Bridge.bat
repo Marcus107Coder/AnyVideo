@@ -1,8 +1,8 @@
 @echo off
-title AnyVideo PC Bridge (USB + Wi-Fi)
-if exist "%~dp0AnyVideo-PC-Bridge.exe" (
-    "%~dp0AnyVideo-PC-Bridge.exe" --host 0.0.0.0
+where pythonw >nul 2>nul
+if %errorlevel%==0 (
+    start "" pythonw "%~dp0pc_bridge_app.py"
 ) else (
-    python "%~dp0pc_bridge.py" --host 0.0.0.0
+    start "" python "%~dp0pc_bridge_app.py"
 )
-pause
+exit /b 0
