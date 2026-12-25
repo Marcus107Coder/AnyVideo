@@ -20,6 +20,10 @@
 | :---: | :---: |
 | <img src="docs/screenshots/pc_connect.png" width="230" alt="Connect to PC Screen" /> | <img src="docs/screenshots/audio_player.png" width="230" alt="Audio-Only Playback UI" /> |
 
+<p align="center">
+  <img src="docs/screenshots/pc_bridge_app.png" width="680" alt="AnyVideo PC Bridge Desktop GUI (True Black OLED)" />
+</p>
+
 ---
 
 ## Highlights & Architecture
