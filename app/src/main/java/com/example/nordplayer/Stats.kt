@@ -44,8 +44,6 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
     var audioDecoder = "not started"
     var audioOutput = "not started"
     var audioSessionId = 0
-    var boostEnabled = false
-    var boostGainDb = 0f
     var sourceLabel = "Local file"
     var bitstreamHdr: String? = null
     var windowHdrMode = false
@@ -243,8 +241,7 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
         val audioMgr = activity.getSystemService(AudioManager::class.java)
         val vol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC)
         val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val boost = if (boostEnabled) "ON (+${String.format(Locale.US, "%.0f", boostGainDb)}dB)" else "OFF"
-        kv("- Buffer / Vol", "${buffered - pos}ms, Vol ${vol * 100 / maxVol}%, Boost: $boost", cyan)
+        kv("- Buffer / Vol", "${buffered - pos}ms, Vol ${vol * 100 / maxVol}%", cyan)
         out.append('\n')
 
         val groups = player.currentTracks.groups

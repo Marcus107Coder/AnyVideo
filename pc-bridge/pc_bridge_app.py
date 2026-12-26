@@ -3,7 +3,7 @@
 
 Unified companion app for Windows & Linux:
 - Sidebar navigation: Overview, Connected Devices, Shared Folders, Settings
-- Unified 3-mode Connection Manager: USB, Same Wi-Fi (LAN), Different Wi-Fi (UPnP / Tailscale)
+- Unified 3-mode Connection Manager: USB, Same Wi-Fi (LAN), Different Wi-Fi (Tunnel / Tailscale)
 - Live Connected Devices list with per-device Disconnect and Block / Unblock controls
 - Persisted Start on System Boot (Windows Task Manager Startup Apps & Linux Autostart)
 - Manual 6-digit Pairing Code display (no clipboard auto-copy, no auto-fill)
@@ -17,9 +17,12 @@ import os
 import socket
 import struct
 import sys
+import threading
+import webbrowser
 from pathlib import Path
 
 import pc_bridge
+import qrcode
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
@@ -199,6 +202,7 @@ QScrollArea {
 
 class _SignalBus(QObject):
     changed = Signal()
+    update_checked = Signal(str, str, bool)
 
 
 def _find_logo_pixmap() -> QPixmap:
@@ -304,15 +308,33 @@ def _card(object_name: str = "card") -> tuple[QFrame, QVBoxLayout]:
     return frame, lay
 
 
+def _qr_pixmap(text: str) -> QPixmap:
+    qr = qrcode.QRCode(border=4, error_correction=qrcode.constants.ERROR_CORRECT_L)
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    cell = max(5, 290 // len(matrix))
+    size = cell * len(matrix)
+    pix = QPixmap(size, size)
+    pix.fill(QColor("white"))
+    painter = QPainter(pix)
+    for y, row in enumerate(matrix):
+        for x, dark in enumerate(row):
+            if dark:
+                painter.fillRect(x * cell, y * cell, cell, cell, QColor("black"))
+    painter.end()
+    return pix
+
+
 class BridgeWindow(QMainWindow):
     def __init__(self, ctrl: pc_bridge.BridgeController, start_in_tray: bool = False) -> None:
         super().__init__()
         self.ctrl = ctrl
         self._force_quit = False
         self._tray_hint_shown = False
-        self._code_visible = False
+        self._qr_visible = True
         self._active_diff_url = ""
-        self._active_conn_code = ""
+        self._latest_release_ver = ""
 
         self.setWindowTitle(f"{pc_bridge.APP_NAME} v{pc_bridge.VERSION}")
         self.setWindowIcon(make_app_icon(0))
@@ -350,8 +372,9 @@ class BridgeWindow(QMainWindow):
         self.btn_overview = self._nav_button("🏠   Overview", 0)
         self.btn_devices = self._nav_button("📱   Devices (0)", 1)
         self.btn_folders = self._nav_button("📁   Shared Folders", 2)
-        self.btn_settings = self._nav_button("⚙   Settings", 3)
-        for btn in (self.btn_overview, self.btn_devices, self.btn_folders, self.btn_settings):
+        self.btn_updates = self._nav_button("🔄   Updates", 3)
+        self.btn_settings = self._nav_button("⚙   Settings", 4)
+        for btn in (self.btn_overview, self.btn_devices, self.btn_folders, self.btn_updates, self.btn_settings):
             sb_lay.addWidget(btn)
         self.btn_overview.setChecked(True)
 
@@ -377,6 +400,7 @@ class BridgeWindow(QMainWindow):
         self.pages.addWidget(self._build_overview_page())
         self.pages.addWidget(self._build_devices_page())
         self.pages.addWidget(self._build_folders_page())
+        self.pages.addWidget(self._build_updates_page())
         self.pages.addWidget(self._build_settings_page())
 
         # Tray icon
@@ -385,12 +409,14 @@ class BridgeWindow(QMainWindow):
         tray_menu = QMenu()
         act_open = QAction("Open AnyVideo PC Bridge", self)
         act_open.triggered.connect(self._restore_window)
-        self.act_tray_code = QAction("Show Pairing Code", self)
-        self.act_tray_code.triggered.connect(self._toggle_code_visibility)
+        self.act_tray_code = QAction("Hide QR Code", self)
+        self.act_tray_code.triggered.connect(self._toggle_qr_visibility)
         self.act_tray_startup = QAction("Start on System Boot", self)
         self.act_tray_startup.setCheckable(True)
         self.act_tray_startup.setChecked(pc_bridge.is_startup_enabled())
         self.act_tray_startup.toggled.connect(self._on_startup_toggled)
+        act_tray_update = QAction("Check for Updates", self)
+        act_tray_update.triggered.connect(lambda: self._check_updates(quiet=False))
         act_quit = QAction("Quit Bridge", self)
         act_quit.triggered.connect(self._quit_completely)
 
@@ -398,14 +424,17 @@ class BridgeWindow(QMainWindow):
         tray_menu.addSeparator()
         tray_menu.addAction(self.act_tray_code)
         tray_menu.addAction(self.act_tray_startup)
+        tray_menu.addAction(act_tray_update)
         tray_menu.addSeparator()
         tray_menu.addAction(act_quit)
         self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
+        self._update_checking = False
         self._bus = _SignalBus()
         self._bus.changed.connect(self.refresh_ui)
+        self._bus.update_checked.connect(self._on_update_result)
         pc_bridge.ON_STATE_CHANGE = lambda: self._bus.changed.emit()
 
         self._timer = QTimer(self)
@@ -427,7 +456,12 @@ class BridgeWindow(QMainWindow):
 
     def _build_overview_page(self) -> QWidget:
         page = QWidget()
-        lay = QVBoxLayout(page)
+        outer_lay = QVBoxLayout(page)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
         lay.setContentsMargins(24, 22, 24, 22)
         lay.setSpacing(14)
 
@@ -445,62 +479,95 @@ class BridgeWindow(QMainWindow):
         hdr.addWidget(self.ov_device_badge)
         lay.addLayout(hdr)
 
-        # Manual Authorization Code Card (NO auto-copy)
-        code_card, code_lay = _card()
-        c_top = QHBoxLayout()
-        ct = QLabel("1. AUTHORIZATION CODE (REQUIRED FOR USB, SAME WI-FI & DIFFERENT WI-FI)")
-        ct.setObjectName("sectionTag")
-        c_top.addWidget(ct, 1)
-        self.toggle_code_btn = QPushButton("Show Codes")
-        self.toggle_code_btn.clicked.connect(self._toggle_code_visibility)
-        new_btn = QPushButton("New Auth Code")
-        new_btn.clicked.connect(self._rotate_code)
-        c_top.addWidget(self.toggle_code_btn)
-        c_top.addWidget(new_btn)
-        code_lay.addLayout(c_top)
+        # QR-Only Pairing Card (High-contrast QR visible by default + Hide/Show toggle + Auto-rotates on pair)
+        qr_card, qr_lay = _card()
+        q_top = QHBoxLayout()
+        qt = QLabel("QR-ONLY PAIRING (SINGLE-USE 256-BIT SECRET)")
+        qt.setObjectName("sectionTag")
+        q_top.addWidget(qt, 1)
+        self.toggle_qr_btn = QPushButton("Hide QR")
+        self.toggle_qr_btn.clicked.connect(self._toggle_qr_visibility)
+        new_qr_btn = QPushButton("New QR")
+        new_qr_btn.clicked.connect(self._refresh_conn_code)
+        q_top.addWidget(self.toggle_qr_btn)
+        q_top.addWidget(new_qr_btn)
+        qr_lay.addLayout(q_top)
 
-        self.code_display = QLabel("• • • • • •")
-        self.code_display.setFont(QFont("Consolas", 28, QFont.Weight.Bold))
-        self.code_display.setStyleSheet("color: #CE7EFF; letter-spacing: 6px;")
-        code_note = QLabel("Type this 6-digit Authorization Code on Android for every mode (USB, Same Wi-Fi, Different Wi-Fi). 5 non-local wrong guesses lock out for 10 min.")
-        code_note.setObjectName("muted")
-        code_note.setWordWrap(True)
-        code_lay.addWidget(self.code_display)
-        code_lay.addWidget(code_note)
-        lay.addWidget(code_card)
+        qr_body = QHBoxLayout()
+        qr_body.setSpacing(18)
+        self.qr_label = QLabel()
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setStyleSheet("background-color: #FFFFFF; border-radius: 12px; padding: 8px;")
+        qr_body.addWidget(self.qr_label)
+
+        qr_info = QVBoxLayout()
+        qr_info.setSpacing(8)
+        self.qr_status_lbl = QLabel("Scan this QR code with AnyVideo on your phone")
+        self.qr_status_lbl.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+        self.qr_status_lbl.setWordWrap(True)
+        qr_hint = QLabel(
+            "Works automatically over USB Cable, Same Wi-Fi, and Different Wi-Fi (Remote Tunnel).\n"
+            "For security, each QR carries a single-use 256-bit secret and rotates automatically as soon as a phone pairs."
+        )
+        qr_hint.setObjectName("muted")
+        qr_hint.setWordWrap(True)
+        qr_info.addWidget(self.qr_status_lbl)
+        qr_info.addWidget(qr_hint)
+        qr_info.addStretch(1)
+        qr_body.addLayout(qr_info, 1)
+        qr_lay.addLayout(qr_body)
+        self._qr_token = ""
+        lay.addWidget(qr_card)
+
+        # Easy Shared Access Switcher on Overview (Selected Folders vs Whole PC Access)
+        acc_card, acc_lay = _card()
+        at = QLabel("SHARED ACCESS MODE")
+        at.setObjectName("sectionTag")
+        acc_lay.addWidget(at)
+        acc_row = QHBoxLayout()
+        acc_row.setSpacing(8)
+        self.ov_sel_btn = QPushButton("📁  Selected Folders (Default)")
+        self.ov_all_btn = QPushButton("🖥  Whole PC Access")
+        self.ov_sel_btn.clicked.connect(lambda: self._set_share_all(False))
+        self.ov_all_btn.clicked.connect(lambda: self._set_share_all(True))
+        acc_row.addWidget(self.ov_sel_btn)
+        acc_row.addWidget(self.ov_all_btn)
+        manage_btn = QPushButton("Manage Folders →")
+        manage_btn.clicked.connect(lambda: self.pages.setCurrentIndex(2))
+        acc_row.addWidget(manage_btn)
+        acc_lay.addLayout(acc_row)
+        self.ov_share_lbl = QLabel("")
+        self.ov_share_lbl.setObjectName("muted")
+        self.ov_share_lbl.setWordWrap(True)
+        acc_lay.addWidget(self.ov_share_lbl)
+        lay.addWidget(acc_card)
 
         # Unified 3-Mode Connection Card
         conn_card, conn_lay = _card()
-        ch = QLabel("UNIFIED CONNECTION MODES")
+        ch = QLabel("CONNECTION TRANSPORTS")
         ch.setObjectName("sectionTag")
         conn_lay.addWidget(ch)
 
         self.usb_row_title, self.usb_row_sub, self.usb_row_badge = self._mode_row(conn_lay, "🔌  1. USB Cable (ADB Bridge)")
         self.lan_row_title, self.lan_row_sub, self.lan_row_badge = self._mode_row(conn_lay, "📶  2. Same Wi-Fi (LAN)")
         self.diff_row_title, self.diff_row_sub, self.diff_row_badge, diff_lay = self._mode_row(
-            conn_lay, "🌐  3. Different Wi-Fi (2. Connection Code — Mobile Data / Remote)", return_layout=True
+            conn_lay, "🌐  3. Different Wi-Fi (Mobile Data / Remote Tunnel)", return_layout=True
         )
-        self.conn_code_display = QLabel("Connection Code: —")
-        self.conn_code_display.setFont(QFont("Consolas", 15, QFont.Weight.Bold))
-        self.conn_code_display.setStyleSheet("color: #2EE59D; letter-spacing: 2px;")
-        self.conn_code_display.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        diff_lay.addWidget(self.conn_code_display)
 
         diff_actions = QHBoxLayout()
         diff_actions.setSpacing(8)
         self.tunnel_btn = QPushButton("Start Remote Tunnel")
         self.tunnel_btn.setObjectName("accent")
         self.tunnel_btn.clicked.connect(self._toggle_remote_tunnel)
-        self.refresh_conn_code_btn = QPushButton("New Conn Code")
-        self.refresh_conn_code_btn.clicked.connect(self._refresh_conn_code)
-        self.refresh_conn_code_btn.setEnabled(False)
         diff_actions.addWidget(self.tunnel_btn)
-        diff_actions.addWidget(self.refresh_conn_code_btn)
         diff_actions.addStretch(1)
         diff_lay.addLayout(diff_actions)
+        conn_lay.addStretch(0)
         lay.addWidget(conn_card)
 
         lay.addStretch(1)
+        scroll.setWidget(inner)
+        outer_lay.addWidget(scroll)
         return page
 
     def _mode_row(
@@ -584,10 +651,24 @@ class BridgeWindow(QMainWindow):
         lay.addWidget(s)
 
         card, c_lay = _card()
-        self.share_all_cb = QCheckBox("Allow Full PC Access (all local drives & user folders)")
-        self.share_all_cb.setChecked(pc_bridge.CONFIG.share_all)
-        self.share_all_cb.toggled.connect(self._on_share_all_toggled)
-        c_lay.addWidget(self.share_all_cb)
+        sw_lbl = QLabel("SHARED ACCESS LEVEL")
+        sw_lbl.setObjectName("sectionTag")
+        c_lay.addWidget(sw_lbl)
+
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(8)
+        self.fol_sel_btn = QPushButton("📁  Selected Folders Only (Default)")
+        self.fol_all_btn = QPushButton("🖥  Whole PC Access (All Drives)")
+        self.fol_sel_btn.clicked.connect(lambda: self._set_share_all(False))
+        self.fol_all_btn.clicked.connect(lambda: self._set_share_all(True))
+        sw_row.addWidget(self.fol_sel_btn)
+        sw_row.addWidget(self.fol_all_btn)
+        c_lay.addLayout(sw_row)
+
+        self.folder_mode_banner = QLabel("")
+        self.folder_mode_banner.setObjectName("muted")
+        self.folder_mode_banner.setWordWrap(True)
+        c_lay.addWidget(self.folder_mode_banner)
 
         self.folder_list = QListWidget()
         c_lay.addWidget(self.folder_list, 1)
@@ -603,6 +684,54 @@ class BridgeWindow(QMainWindow):
         btns.addStretch(1)
         c_lay.addLayout(btns)
         lay.addWidget(card, 1)
+        return page
+
+    def _build_updates_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 22, 24, 22)
+        lay.setSpacing(14)
+
+        t = QLabel("Updates")
+        t.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
+        s = QLabel("Check GitHub Releases for newer AnyVideo & PC Bridge builds.")
+        s.setObjectName("muted")
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        card, c_lay = _card()
+        uh = QLabel("VERSION & AUTO-UPDATE")
+        uh.setObjectName("sectionTag")
+        c_lay.addWidget(uh)
+
+        cur_lbl = QLabel(f"Installed Version: v{pc_bridge.VERSION}")
+        cur_lbl.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+        c_lay.addWidget(cur_lbl)
+
+        self.upd_status_lbl = QLabel("Status: Click Check for Updates to query GitHub.")
+        self.upd_status_lbl.setObjectName("muted")
+        self.upd_status_lbl.setWordWrap(True)
+        c_lay.addWidget(self.upd_status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.upd_check_btn = QPushButton("Check for Updates")
+        self.upd_check_btn.setObjectName("accent")
+        self.upd_check_btn.clicked.connect(self._check_updates)
+        self.upd_open_btn = QPushButton("Open Download Page")
+        self.upd_open_btn.clicked.connect(lambda: webbrowser.open(pc_bridge.RELEASES_PAGE))
+        btn_row.addWidget(self.upd_check_btn)
+        btn_row.addWidget(self.upd_open_btn)
+        btn_row.addStretch(1)
+        c_lay.addLayout(btn_row)
+
+        self.upd_auto_cb = QCheckBox("Auto-Update: check GitHub for a new release when PC Bridge starts")
+        self.upd_auto_cb.setChecked(pc_bridge.CONFIG.auto_update_check)
+        self.upd_auto_cb.toggled.connect(self._on_update_toggled)
+        c_lay.addWidget(self.upd_auto_cb)
+
+        lay.addWidget(card)
+        lay.addStretch(1)
         return page
 
     def _build_settings_page(self) -> QWidget:
@@ -625,15 +754,20 @@ class BridgeWindow(QMainWindow):
         self.startup_cb.toggled.connect(self._on_startup_toggled)
         c_lay.addWidget(self.startup_cb)
 
-        self.upnp_cb = QCheckBox("Enable Different Wi-Fi UPnP port mapping on router (when supported)")
-        self.upnp_cb.setChecked(pc_bridge.CONFIG.remote_enabled)
-        self.upnp_cb.toggled.connect(self._on_upnp_toggled)
-        c_lay.addWidget(self.upnp_cb)
-
         self.auto_tunnel_cb = QCheckBox("Auto-start Different Wi-Fi Remote Tunnel when PC Bridge launches")
         self.auto_tunnel_cb.setChecked(pc_bridge.CONFIG.auto_tunnel)
         self.auto_tunnel_cb.toggled.connect(self._on_auto_tunnel_toggled)
         c_lay.addWidget(self.auto_tunnel_cb)
+
+        self.update_cb = QCheckBox("Check GitHub for a new version when PC Bridge starts")
+        self.update_cb.setChecked(pc_bridge.CONFIG.auto_update_check)
+        self.update_cb.toggled.connect(self._on_update_toggled)
+        c_lay.addWidget(self.update_cb)
+        self.update_btn = QPushButton("Check for Updates")
+        self.update_btn.clicked.connect(self._check_updates)
+        c_lay.addWidget(self.update_btn)
+        if pc_bridge.CONFIG.auto_update_check:
+            QTimer.singleShot(3000, lambda: self._check_updates(quiet=True))
 
         fw_row = QHBoxLayout()
         self.fw_lbl = QLabel("Checking Firewall status…")
@@ -750,12 +884,13 @@ class BridgeWindow(QMainWindow):
             else:
                 self._restore_window()
 
-    def _toggle_code_visibility(self) -> None:
-        self._code_visible = not self._code_visible
+    def _toggle_qr_visibility(self) -> None:
+        self._qr_visible = not self._qr_visible
         self.refresh_ui()
 
-    def _rotate_code(self) -> None:
-        pc_bridge.CONFIG.rotate_code()
+    def _set_share_all(self, allow_all: bool) -> None:
+        pc_bridge.CONFIG.set_share_all(allow_all)
+        self._reload_folders()
         self.refresh_ui()
 
     def _reload_folders(self) -> None:
@@ -764,18 +899,27 @@ class BridgeWindow(QMainWindow):
             share_all = pc_bridge.CONFIG.share_all
             folders = list(pc_bridge.CONFIG.shared_folders)
         if share_all:
-            it = QListWidgetItem("Whole PC shared (all local drives & folders)")
+            it = QListWidgetItem("Whole PC shared (all local drives & user folders)")
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             self.folder_list.addItem(it)
+            self.folder_mode_banner.setText("Whole PC Access is ACTIVE — all drives and user folders are visible to paired phones.")
         else:
             for f in folders:
                 self.folder_list.addItem(QListWidgetItem(f))
+            self.folder_mode_banner.setText("Selected Folders mode (default) — only the folders listed below are shared.")
         self.add_folder_btn.setEnabled(not share_all)
         self.rem_folder_btn.setEnabled(not share_all)
-
-    def _on_share_all_toggled(self, checked: bool) -> None:
-        pc_bridge.CONFIG.set_share_all(checked)
-        self._reload_folders()
+        for btn_sel, btn_all in ((self.ov_sel_btn, self.ov_all_btn), (self.fol_sel_btn, self.fol_all_btn)):
+            btn_sel.setObjectName("accent" if not share_all else "")
+            btn_all.setObjectName("accent" if share_all else "")
+            btn_sel.style().polish(btn_sel)
+            btn_all.style().polish(btn_all)
+        if hasattr(self, "ov_share_lbl"):
+            if share_all:
+                self.ov_share_lbl.setText("Active: Whole PC Access (all local drives)")
+            else:
+                names = ", ".join(os.path.basename(f.rstrip("\\/")) or f for f in folders) or "None"
+                self.ov_share_lbl.setText(f"Active: Selected Folders only ({names})")
 
     def _add_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Choose Folder to Share With AnyVideo")
@@ -800,10 +944,67 @@ class BridgeWindow(QMainWindow):
             w.setChecked(actual)
             w.blockSignals(False)
 
-    def _on_upnp_toggled(self, checked: bool) -> None:
-        pc_bridge.CONFIG.set_remote_enabled(checked)
-        self.ctrl.refresh_remote_mapping()
-        self.refresh_ui()
+    def _on_update_toggled(self, checked: bool) -> None:
+        with pc_bridge.CONFIG.lock:
+            pc_bridge.CONFIG.auto_update_check = bool(checked)
+            pc_bridge.CONFIG.save_locked()
+        for w in (self.update_cb, getattr(self, "upd_auto_cb", None)):
+            if w is not None and w.isChecked() != bool(checked):
+                w.blockSignals(True)
+                w.setChecked(bool(checked))
+                w.blockSignals(False)
+
+    def _check_updates(self, _clicked: bool = False, quiet: bool = False) -> None:
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if hasattr(self, "upd_status_lbl"):
+            self.upd_status_lbl.setText("Status: Checking GitHub Releases…")
+        if not quiet:
+            for btn in (getattr(self, "update_btn", None), getattr(self, "upd_check_btn", None)):
+                if btn is not None:
+                    btn.setEnabled(False)
+                    btn.setText("Checking…")
+
+        def worker() -> None:
+            try:
+                latest = pc_bridge.newer_release() or ""
+                self._bus.update_checked.emit(latest, "", quiet)
+            except Exception as e:
+                self._bus.update_checked.emit("", str(e), quiet)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_result(self, latest: str, err: str, quiet: bool) -> None:
+        self._update_checking = False
+        for btn in (getattr(self, "update_btn", None), getattr(self, "upd_check_btn", None)):
+            if btn is not None:
+                btn.setEnabled(True)
+                btn.setText("Check for Updates")
+        if err:
+            if hasattr(self, "upd_status_lbl"):
+                self.upd_status_lbl.setText("Status: Could not reach GitHub Releases.")
+            if not quiet:
+                QMessageBox.information(self, pc_bridge.APP_NAME, "Could not check GitHub for updates.")
+            return
+        if latest:
+            self._latest_release_ver = latest
+            if hasattr(self, "btn_updates"):
+                self.btn_updates.setText(f"🔄   Updates (v{latest}!)")
+            if hasattr(self, "upd_status_lbl"):
+                self.upd_status_lbl.setText(f"Status: New version v{latest} is available (installed: v{pc_bridge.VERSION}).")
+            text = f"AnyVideo v{latest} is available (installed: v{pc_bridge.VERSION}). Open the download page?"
+            if QMessageBox.question(self, pc_bridge.APP_NAME, text) == QMessageBox.StandardButton.Yes:
+                webbrowser.open(pc_bridge.RELEASES_PAGE)
+        else:
+            if hasattr(self, "upd_status_lbl"):
+                self.upd_status_lbl.setText(f"Status: Up to date (v{pc_bridge.VERSION} is the latest release).")
+            if not quiet:
+                QMessageBox.information(
+                    self,
+                    pc_bridge.APP_NAME,
+                    f"You have the latest version (v{pc_bridge.VERSION}).",
+                )
 
     def _on_auto_tunnel_toggled(self, checked: bool) -> None:
         pc_bridge.CONFIG.set_auto_tunnel(checked)
@@ -821,7 +1022,7 @@ class BridgeWindow(QMainWindow):
         self.refresh_ui()
 
     def _refresh_conn_code(self) -> None:
-        pc_bridge.schedule_conn_code_publish(force=True)
+        pc_bridge.rotate_pair_secret()
         self.refresh_ui()
 
     def _refresh_firewall_status(self) -> None:
@@ -836,22 +1037,25 @@ class BridgeWindow(QMainWindow):
         QMessageBox.information(self, pc_bridge.APP_NAME, msg)
 
     def refresh_ui(self) -> None:
-        code = pc_bridge.CONFIG.pair_code
-        if self._code_visible:
-            self.code_display.setText(" ".join(code))
-            self.toggle_code_btn.setText("Hide Codes")
-            self.act_tray_code.setText(f"Hide Codes ({code})")
+        if self._qr_visible:
+            self.toggle_qr_btn.setText("Hide QR")
+            self.act_tray_code.setText("Hide QR Code")
+            token = pc_bridge.pairing_token()
+            if token != self._qr_token:
+                self._qr_token = token
+                self.qr_label.setPixmap(_qr_pixmap(token))
+            self.qr_status_lbl.setText("Scan this QR code with AnyVideo on your phone")
         else:
-            self.code_display.setText("• • • • • •")
-            self.toggle_code_btn.setText("Show Codes")
-            self.act_tray_code.setText("Show Codes")
+            self.toggle_qr_btn.setText("Show QR")
+            self.act_tray_code.setText("Show QR Code")
+            self.qr_status_lbl.setText("QR code hidden — click Show QR when ready to pair")
+        self.qr_label.setVisible(self._qr_visible)
 
         devices = pc_bridge.connected_devices_snapshot()
         with pc_bridge.CONFIG.lock:
             blocked = list(pc_bridge.CONFIG.blocked_devices)
         with pc_bridge.RUNTIME_LOCK:
             usbs = list(pc_bridge.USB_SERIALS)
-            upnp = dict(pc_bridge.UPNP_STATUS)
 
         count = len(devices)
         self.btn_devices.setText(f"📱   Devices ({count})")
@@ -870,7 +1074,7 @@ class BridgeWindow(QMainWindow):
         if usbs:
             self.usb_row_badge.setText("Connected")
             self.usb_row_badge.setObjectName("badgeOk")
-            self.usb_row_sub.setText(f"ADB tunnel active ({', '.join(usbs)}) — tap USB Cable on Android & enter code")
+            self.usb_row_sub.setText(f"ADB tunnel active ({', '.join(usbs)}) — scan the QR code on Android")
         else:
             self.usb_row_badge.setText("Waiting")
             self.usb_row_badge.setObjectName("badgeMuted")
@@ -889,34 +1093,14 @@ class BridgeWindow(QMainWindow):
             self.lan_row_sub.setText("No Wi-Fi / Ethernet IP detected")
         self.lan_row_badge.style().polish(self.lan_row_badge)
 
-        # Mode 3: Different Wi-Fi (2 Codes: Connection Code + Auth Code)
+        # Mode 3: Different network (Remote Tunnel / Tailscale)
         with pc_bridge._TUNNEL_LOCK:
             tun = dict(pc_bridge.TUNNEL_STATUS)
-        with pc_bridge._CONN_CODE_LOCK:
-            cc = dict(pc_bridge.CONN_CODE_STATUS)
         ts = pc_bridge.tailscale_ips()
-        ext_ip = upnp.get("external_ip", "")
-        endpoints = []
-        primary_diff_url = ""
-        if tun.get("state") == "running" and tun.get("url"):
-            primary_diff_url = tun["url"]
-            endpoints.append("Remote Tunnel online")
-        if ts:
-            ts_url = f"http://{ts[0]}:{self.ctrl.port}"
-            if not primary_diff_url:
-                primary_diff_url = ts_url
-            endpoints.append("Tailscale ready")
-        if ext_ip:
-            upnp_url = f"http://{ext_ip}:{self.ctrl.port}"
-            if not primary_diff_url:
-                primary_diff_url = upnp_url
-            endpoints.append("UPnP forwarded")
-
-        self._active_diff_url = primary_diff_url
-        self._active_conn_code = cc.get("code", "")
-        self.refresh_conn_code_btn.setEnabled(bool(primary_diff_url))
-
         tun_state = tun.get("state", "stopped")
+        online = tun_state == "running" and bool(tun.get("url"))
+        self._active_diff_url = tun.get("url", "") if online else (f"http://{ts[0]}:{self.ctrl.port}" if ts else "")
+
         if tun_state in ("downloading", "starting"):
             self.tunnel_btn.setText("Stop Tunnel")
             self.tunnel_btn.setObjectName("warn")
@@ -928,37 +1112,14 @@ class BridgeWindow(QMainWindow):
             self.tunnel_btn.setObjectName("accent")
         self.tunnel_btn.style().polish(self.tunnel_btn)
 
-        cc_state = cc.get("state", "idle")
-        if self._active_conn_code:
-            shown_cc = self._active_conn_code if self._code_visible else "• • • • •"
-            self.conn_code_display.setText(f"Connection Code:  {shown_cc}")
+        if self._active_diff_url:
             self.diff_row_badge.setText("Ready")
             self.diff_row_badge.setObjectName("badgeOk")
-            hint = "" if self._code_visible else " (click Show Codes above to reveal)"
-            self.diff_row_sub.setText(
-                f"{' • '.join(endpoints)} — Type this Connection Code + Auth Code on Android{hint}."
-            )
-        elif cc_state == "publishing":
-            self.conn_code_display.setText("Connection Code:  Generating…")
-            self.diff_row_badge.setText("Preparing")
-            self.diff_row_badge.setObjectName("badgePurple")
-            self.diff_row_sub.setText(cc.get("detail") or "Generating Different Wi-Fi Connection Code…")
-        elif cc_state == "error":
-            self.conn_code_display.setText("Connection Code:  Unavailable")
-            self.diff_row_badge.setText("Error")
-            self.diff_row_badge.setObjectName("badgeMuted")
-            self.diff_row_sub.setText(cc.get("detail") or "Could not publish Connection Code — click New Conn Code to retry.")
-        elif tun_state in ("downloading", "starting", "error"):
-            self.conn_code_display.setText("Connection Code:  —")
-            self.diff_row_badge.setText("Connecting" if tun_state != "error" else "Error")
-            self.diff_row_badge.setObjectName("badgePurple" if tun_state != "error" else "badgeMuted")
-            self.diff_row_sub.setText(tun.get("detail") or "Preparing Remote Tunnel…")
+            self.diff_row_sub.setText(("Encrypted tunnel online" if online else "Tailscale ready") + " — included in QR code.")
         else:
-            self.conn_code_display.setText("Connection Code:  —")
-            self.diff_row_badge.setText("Setup")
+            self.diff_row_badge.setText("Off" if tun_state != "error" else "Error")
             self.diff_row_badge.setObjectName("badgeMuted")
-            upnp_note = upnp.get("detail") or "Router UPnP unavailable"
-            self.diff_row_sub.setText(f"{upnp_note} — Click 'Start Remote Tunnel' to get a Different Wi-Fi Connection Code.")
+            self.diff_row_sub.setText(tun.get("detail") or "Remote access is off. Start Remote Tunnel to use mobile data.")
         self.diff_row_badge.style().polish(self.diff_row_badge)
 
         self._refresh_device_lists(devices, blocked)
@@ -1006,7 +1167,7 @@ def run() -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(QSS)
 
-    ctrl = pc_bridge.BridgeController(host=args.host, port=args.port, pair_required=True, enable_upnp=True)
+    ctrl = pc_bridge.BridgeController(host=args.host, port=args.port, pair_required=True)
 
     if not ctrl.start():
         QMessageBox.information(

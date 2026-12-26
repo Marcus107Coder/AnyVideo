@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
-VERSION = "1.2"
+VERSION = "1.3"
 APP_NAME = "AnyVideo PC Bridge"
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766
@@ -97,27 +97,14 @@ def _same_path(a: str, b: str) -> bool:
 
 
 def default_shared_folders() -> list[str]:
+    """Only media folders by default. Never the home folder or a whole drive."""
     home = Path.home()
-    candidates = [
-        home / "Videos",
-        home / "Movies",
-        home / "Music",
-        home / "Downloads",
-        home / "Desktop",
-        home / "Documents",
-        home / "Pictures",
-        home / "OneDrive" / "Desktop",
-        home / "OneDrive" / "Documents",
-        home / "OneDrive" / "Pictures",
-    ]
     out: list[str] = []
-    for p in candidates:
+    for p in (home / "Videos", home / "Movies", home / "Music"):
         if p.is_dir():
             rp = str(p.resolve())
             if not any(_same_path(x, rp) for x in out):
                 out.append(rp)
-    if not out:
-        out.append(str(home.resolve()))
     return out
 
 
@@ -127,13 +114,13 @@ class BridgeConfig:
         self.pc_id: str = secrets.token_hex(12)
         self.pair_code: str = f"{secrets.randbelow(1_000_000):06d}"
         self.pair_required: bool = True
-        self.share_all: bool = True
+        self.share_all: bool = False
         self.share_mode_explicit: bool = False
         self.shared_folders: list[str] = default_shared_folders()
         self.port: int = DEFAULT_PORT
         self.auto_start: bool = False
-        self.remote_enabled: bool = True
         self.auto_tunnel: bool = False
+        self.auto_update_check: bool = False
         self.blocked_devices: list[dict] = []  # [{id, name, ip, blocked_at}]
         self.load()
 
@@ -151,11 +138,10 @@ class BridgeConfig:
                         self.pc_id = pc_id
                     self.share_mode_explicit = bool(data.get("share_mode_explicit", False))
                     if "share_all" in data:
-                        self.share_all = bool(data["share_all"]) if self.share_mode_explicit else True
+                        self.share_all = bool(data["share_all"]) if self.share_mode_explicit else False
                     if "auto_start" in data:
                         self.auto_start = bool(data["auto_start"])
-                    if "remote_enabled" in data:
-                        self.remote_enabled = bool(data["remote_enabled"])
+                    self.auto_update_check = bool(data.get("auto_update_check", False))
                     if "auto_tunnel" in data:
                         self.auto_tunnel = bool(data["auto_tunnel"])
                     if isinstance(data.get("shared_folders"), list):
@@ -179,6 +165,12 @@ class BridgeConfig:
                                     "blocked_at": str(item.get("blocked_at", "")),
                                 })
                         self.blocked_devices = cleaned
+                    if int(data.get("security_version", 0) or 0) < 2:
+                        # Older versions shared the whole PC and opened it to the internet.
+                        self.share_all = False
+                        self.share_mode_explicit = False
+                        self.shared_folders = default_shared_folders()
+                        self.auto_tunnel = False
                 except Exception:
                     pass
             self.save_locked()
@@ -186,6 +178,7 @@ class BridgeConfig:
     def save_locked(self) -> None:
         try:
             payload = {
+                "security_version": 2,
                 "pc_id": self.pc_id,
                 "pair_code": self.pair_code,
                 "share_all": self.share_all,
@@ -193,19 +186,19 @@ class BridgeConfig:
                 "shared_folders": self.shared_folders,
                 "port": self.port,
                 "auto_start": self.auto_start,
-                "remote_enabled": self.remote_enabled,
                 "auto_tunnel": self.auto_tunnel,
+                "auto_update_check": self.auto_update_check,
                 "blocked_devices": self.blocked_devices,
             }
             config_file().write_text(json.dumps(payload, indent=2), encoding="utf-8")
         except OSError:
             pass
 
-    def rotate_code(self, force_conn_republish: bool = True) -> str:
+    def rotate_code(self) -> str:
         with self.lock:
             self.pair_code = f"{secrets.randbelow(1_000_000):06d}"
             self.save_locked()
-        schedule_conn_code_publish(force=force_conn_republish)
+        rotate_pair_secret()
         _notify_state_change()
         return self.pair_code
 
@@ -213,7 +206,6 @@ class BridgeConfig:
         with self.lock:
             self.pair_code = code
             self.save_locked()
-        schedule_conn_code_publish(force=True)
         _notify_state_change()
 
     def set_share_all(self, allow_all: bool, explicit: bool = True) -> None:
@@ -222,11 +214,7 @@ class BridgeConfig:
             if explicit:
                 self.share_mode_explicit = True
             self.save_locked()
-
-    def set_remote_enabled(self, enabled: bool) -> None:
-        with self.lock:
-            self.remote_enabled = bool(enabled)
-            self.save_locked()
+        invalidate_list_cache()
 
     def set_auto_tunnel(self, enabled: bool) -> None:
         with self.lock:
@@ -241,6 +229,7 @@ class BridgeConfig:
             if not any(_same_path(existing, norm) for existing in self.shared_folders):
                 self.shared_folders.append(norm)
                 self.save_locked()
+            invalidate_list_cache()
             return True
 
     def remove_folder(self, folder: str) -> bool:
@@ -250,6 +239,7 @@ class BridgeConfig:
             self.shared_folders = [f for f in self.shared_folders if not _same_path(f, norm)]
             if len(self.shared_folders) != before:
                 self.save_locked()
+                invalidate_list_cache()
                 return True
             return False
 
@@ -301,12 +291,9 @@ USB_SERIALS: list[str] = []
 SESSIONS: dict[str, dict] = {}
 ACTIVE_STREAM_SOCKETS: dict[str, set[socket.socket]] = {}
 ACTIVE_PRESENCE: dict[str, str] = {}
-UPNP_STATUS: dict[str, str] = {"state": "idle", "external_ip": "", "detail": ""}
 TUNNEL_STATUS: dict[str, str] = {"state": "stopped", "url": "", "detail": "", "bin": ""}
-CONN_CODE_STATUS: dict[str, str] = {"code": "", "state": "idle", "detail": ""}
 _TUNNEL_LOCK = threading.RLock()
 _TUNNEL_PROC: subprocess.Popen | None = None
-_CONN_CODE_LOCK = threading.RLock()
 ON_STATE_CHANGE = None
 
 
@@ -320,8 +307,10 @@ def _notify_state_change() -> None:
 
 
 def is_path_allowed(target: str) -> bool:
-    if not target:
+    if not target or "\x00" in target:
         return False
+    if target.replace("/", "\\").startswith("\\\\"):
+        return False  # network (UNC) paths are never served
     try:
         real_target = os.path.normcase(os.path.realpath(os.path.abspath(target)))
     except OSError:
@@ -337,6 +326,59 @@ def is_path_allowed(target: str) -> bool:
             except (ValueError, OSError):
                 continue
     return False
+
+
+LIST_CACHE_LOCK = threading.Lock()
+LIST_CACHE: dict[str, tuple] = {}
+ROOTS_CACHE: dict[str, tuple] = {}
+RUNTIME_INSTANCE_ID: str = secrets.token_hex(8)
+
+
+def invalidate_list_cache(path: str | None = None) -> None:
+    with LIST_CACHE_LOCK:
+        if path is None:
+            LIST_CACHE.clear()
+            ROOTS_CACHE.clear()
+            return
+        ap = os.path.normcase(os.path.abspath(path))
+        parent = os.path.normcase(os.path.dirname(ap))
+        for k in list(LIST_CACHE.keys()):
+            kn = os.path.normcase(k)
+            if kn == ap or kn == parent:
+                LIST_CACHE.pop(k, None)
+
+
+def _is_link(entry: os.DirEntry) -> bool:
+    """Symlink or Windows junction: only these can point outside a shared folder."""
+    try:
+        if entry.is_symlink():
+            return True
+        return bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return True
+
+
+RELEASES_API = "https://api.github.com/repos/Marcus107Coder/AnyVideo/releases/latest"
+RELEASES_PAGE = "https://github.com/Marcus107Coder/AnyVideo/releases/latest"
+
+
+def newer_release() -> str:
+    """Version string of a newer GitHub release, or "" if this one is current."""
+    req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "AnyVideo-PC-Bridge"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        tag = str(json.loads(resp.read().decode("utf-8")).get("tag_name", "")).lstrip("vV")
+
+    def parts(v: str) -> tuple:
+        return tuple(int(x) for x in v.split(".") if x.isdigit())
+
+    return tag if parts(tag) > parts(VERSION) else ""
+
+
+def is_safe_name(name: str) -> bool:
+    if not name or name in (".", "..") or any(ord(c) < 32 for c in name):
+        return False
+    bad = '/\\:*?"<>|' if os.name == "nt" else "/"
+    return not any(c in bad for c in name)
 
 
 def is_safe_delete_target(target: str) -> bool:
@@ -667,71 +709,21 @@ def _upnp_soap(ctrl_url: str, svc: str, action: str, inner_xml: str) -> str:
         return resp.read().decode("utf-8", "replace")
 
 
-def ensure_upnp_mapping(port: int) -> None:
-    lan_ip = primary_lan_ip()
-    if not lan_ip:
-        with RUNTIME_LOCK:
-            UPNP_STATUS.update({"state": "unavailable", "external_ip": "", "detail": "No active LAN IP"})
-        _notify_state_change()
-        return
+def remove_old_upnp_mapping(port: int) -> None:
+    """Delete the router port forward that versions up to 1.2 created."""
     try:
         found = _ssdp_find_igd()
-        if not found:
-            with RUNTIME_LOCK:
-                UPNP_STATUS.update({"state": "no_igd", "external_ip": "", "detail": "Router UPnP off (Tailscale supported)"})
-            _notify_state_change()
-            return
-        ctrl_url, svc = found
-        _upnp_soap(
-            ctrl_url,
-            svc,
-            "AddPortMapping",
-            "<NewRemoteHost></NewRemoteHost>"
-            f"<NewExternalPort>{port}</NewExternalPort>"
-            "<NewProtocol>TCP</NewProtocol>"
-            f"<NewInternalPort>{port}</NewInternalPort>"
-            f"<NewInternalClient>{lan_ip}</NewInternalClient>"
-            "<NewEnabled>1</NewEnabled>"
-            "<NewPortMappingDescription>AnyVideo PC Bridge</NewPortMappingDescription>"
-            "<NewLeaseDuration>0</NewLeaseDuration>",
-        )
-        ext_resp = _upnp_soap(ctrl_url, svc, "GetExternalIPAddress", "")
-        em = re.search(r"<NewExternalIPAddress>([^<]+)</NewExternalIPAddress>", ext_resp)
-        ext_ip = em.group(1).strip() if em else ""
-        with RUNTIME_LOCK:
-            UPNP_STATUS.update({
-                "state": "mapped",
-                "external_ip": ext_ip,
-                "ctrl_url": ctrl_url,
-                "svc": svc,
-                "detail": f"Port {port} forwarded via UPnP" if ext_ip else "UPnP mapped",
-            })
-        if ext_ip:
-            schedule_conn_code_publish()
-        _notify_state_change()
-    except Exception as e:
-        with RUNTIME_LOCK:
-            UPNP_STATUS.update({"state": "error", "external_ip": "", "detail": str(e)[:80]})
-        _notify_state_change()
-
-
-def remove_upnp_mapping(port: int) -> None:
-    with RUNTIME_LOCK:
-        ctrl_url = UPNP_STATUS.get("ctrl_url", "")
-        svc = UPNP_STATUS.get("svc", "")
-        UPNP_STATUS.update({"state": "idle", "external_ip": "", "ctrl_url": "", "svc": "", "detail": ""})
-    if ctrl_url and svc:
-        try:
+        if found:
             _upnp_soap(
-                ctrl_url,
-                svc,
+                found[0],
+                found[1],
                 "DeletePortMapping",
                 "<NewRemoteHost></NewRemoteHost>"
                 f"<NewExternalPort>{port}</NewExternalPort>"
                 "<NewProtocol>TCP</NewProtocol>",
             )
-        except Exception:
-            pass
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +752,7 @@ def udp_discovery_loop(port: int, lan_enabled: bool, stop_event: threading.Event
                 payload = json.dumps({
                     "host": socket.gethostname(),
                     "pcId": CONFIG.pc_id,
+                    "instanceId": RUNTIME_INSTANCE_ID,
                     "port": port,
                     "ips": local_lan_ips(),
                     "version": VERSION,
@@ -777,20 +770,20 @@ STRIKES: dict[str, list] = {}
 STRIKE_LOCK = threading.Lock()
 
 
-def check_code(client: str, provided: str) -> int:
-    """0 = correct, 1 = wrong or missing, 2 = locked out. Counts distinct wrong codes."""
-    expected = CONFIG.pair_code
+def check_secret(client: str, provided: str) -> int:
+    """0 = correct, 1 = wrong or missing, 2 = locked out. Counts distinct wrong QR secrets."""
+    expected = PAIR_SECRET
     with STRIKE_LOCK:
         now = time.monotonic()
         mine = STRIKES.setdefault(client, [set(), now, 0.0])
         total = STRIKES.setdefault("*", [set(), now, 0.0])
         if mine[2] > now or total[2] > now:
             return 2
-        if hmac.compare_digest(provided.encode(), expected.encode()):
+        if provided and hmac.compare_digest(provided.encode(), expected.encode()):
             return 0
         if not provided:
             return 1
-        for entry, item, limit in ((mine, provided[:16], 5), (total, client + "|" + provided[:16], 30)):
+        for entry, item, limit in ((mine, provided[:24], 5), (total, client + "|" + provided[:24], 30)):
             if now - entry[1] > 600:
                 entry[0].clear()
                 entry[1] = now
@@ -974,6 +967,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
             host = host[:host.rfind(":")]
         return host in ("127.0.0.1", "localhost", "[::1]")
 
+    def _accepts_code(self) -> bool:
+        """The 6-digit code is only for USB, the local network and Tailscale."""
+        if self._is_usb_local():
+            return True
+        if self._is_loopback_ip():
+            return False  # came through a tunnel or proxy
+        try:
+            ip = ipaddress.ip_address(self._peer_ip().split("%")[0])
+        except ValueError:
+            return False
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return ip.is_private or ip.is_link_local or (ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"))
+
     def _provided_token(self, qs: dict[str, str]) -> str:
         hdr = (self.headers.get("X-AnyVideo-Session") or "").strip()
         return hdr if hdr else (qs.get("token") or "").strip()
@@ -1009,7 +1015,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     sess["mode"] = mode
                     return True, False
 
-        if not CONFIG.pair_required or not CONFIG.pair_code:
+        if not CONFIG.pair_required:
             # Only open an unauthenticated session when pairing is explicitly disabled (--no-pair)
             with RUNTIME_LOCK:
                 existing = SESSIONS.get(dev_id)
@@ -1030,12 +1036,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
             _notify_state_change()
             return True, False
 
-        code = self._provided_code(qs)
-        if code:
-            ok_code = hmac.compare_digest(code, CONFIG.pair_code) if self._is_usb_local() else (check_code(ip, code) == 0)
-            if ok_code:
-                self._open_authenticated_session(dev_id, self._device_name(qs), ip, mode)
-                return True, False
         return False, False
 
     def _open_authenticated_session(self, dev_id: str, name: str, ip: str, mode: str) -> str:
@@ -1076,15 +1076,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or length > 64 * 1024:
+            self.close_connection = True
+            raise ValueError("Request body too large")
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid request")
+        return data
 
     def _send_file(self, path: str, head_only: bool, dev_id: str = "") -> None:
-        if not path or not os.path.isfile(path):
-            send_json(self, 404, {"error": "File not found"})
-            return
         if not is_path_allowed(path):
             send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
+            return
+        if not os.path.isfile(path):
+            send_json(self, 404, {"error": "File not found"})
             return
         try:
             st = os.stat(path)
@@ -1248,7 +1254,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if revoked and self._provided_token(qs):
                     send_json(self, 403, {"ok": False, "disconnected": True, "error": "Disconnected by PC"})
                     return
-                pair_needed = bool(CONFIG.pair_required and CONFIG.pair_code)
+                pair_needed = bool(CONFIG.pair_required)
                 with RUNTIME_LOCK:
                     sess = SESSIONS.get(dev_id) or {}
                     tok = sess.get("token", "") if ok else ""
@@ -1257,62 +1263,99 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 send_json(self, 200, {
                     "ok": True,
                     "pcId": CONFIG.pc_id,
+                    "instanceId": RUNTIME_INSTANCE_ID,
                     "host": socket.gethostname(),
                     "platform": sys.platform,
                     "version": VERSION,
                     "mode": resp_mode,
                     "activeMode": active_mode,
                     "pairRequired": pair_needed,
+                    "qrOnly": True,
                     "authenticated": ok,
                     "sessionToken": tok,
                 })
             elif route == "/api/roots":
                 if not self._require_auth(qs):
                     return
+                with CONFIG.lock:
+                    cfg_sig = (CONFIG.share_all, tuple(CONFIG.shared_folders))
+                with LIST_CACHE_LOCK:
+                    r_hit = ROOTS_CACHE.get("roots")
+                    if r_hit and r_hit[0] == cfg_sig and time.monotonic() - r_hit[1] < 10.0:
+                        shortcuts, drives = r_hit[2]
+                    else:
+                        shortcuts = drives = None
+                if shortcuts is None:
+                    shortcuts = list_quick_folders()
+                    drives = list_drives()
+                    with LIST_CACHE_LOCK:
+                        ROOTS_CACHE["roots"] = (cfg_sig, time.monotonic(), (shortcuts, drives))
                 send_json(self, 200, {
                     "pcId": CONFIG.pc_id,
                     "host": socket.gethostname(),
-                    "shortcuts": list_quick_folders(),
-                    "drives": list_drives(),
+                    "shortcuts": shortcuts,
+                    "drives": drives,
                 })
             elif route == "/api/list":
                 if not self._require_auth(qs):
                     return
                 target = qs.get("path", "")
-                if not target or not os.path.isdir(target):
-                    send_json(self, 404, {"error": "Folder not found"})
-                    return
                 if not is_path_allowed(target):
                     send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
                     return
-                entries = []
-                with os.scandir(target) as it:
-                    for entry in it:
-                        try:
-                            if not CONFIG.share_all and not is_path_allowed(entry.path):
-                                continue
+                if not os.path.isdir(target):
+                    send_json(self, 404, {"error": "Folder not found"})
+                    return
+                key = os.path.abspath(target)
+                with CONFIG.lock:
+                    cfg_share_all = CONFIG.share_all
+                    cfg_folders = tuple(CONFIG.shared_folders)
+                stamp = (os.stat(target).st_mtime_ns, cfg_share_all, cfg_folders)
+                with LIST_CACHE_LOCK:
+                    hit = LIST_CACHE.get(key)
+                    if hit and hit[0] == stamp and time.monotonic() - hit[1] < 30.0:
+                        entries = hit[2]
+                    else:
+                        entries = None
+                if entries is None:
+                    entries = []
+                    with os.scandir(target) as it:
+                        for entry in it:
                             try:
-                                st = entry.stat(follow_symlinks=True)
+                                is_lnk = _is_link(entry)
+                                if not cfg_share_all and is_lnk and not is_path_allowed(entry.path):
+                                    continue
+                                if is_lnk:
+                                    try:
+                                        st = entry.stat(follow_symlinks=True)
+                                    except OSError:
+                                        st = entry.stat(follow_symlinks=False)
+                                else:
+                                    # Non-symlink Win32 FindNextFile entries already contain stat metadata (zero extra syscalls)
+                                    st = entry.stat(follow_symlinks=False)
+                                is_dir = stat.S_ISDIR(st.st_mode)
+                                name = entry.name
+                                if name.startswith("$") and is_dir:
+                                    continue
+                                mime, _ = mimetypes.guess_type(name)
+                                entries.append({
+                                    "name": name,
+                                    "path": entry.path,
+                                    "isDir": is_dir,
+                                    "size": 0 if is_dir else st.st_size,
+                                    "mtime": int(st.st_mtime * 1000),
+                                    "isVideo": (not is_dir) and is_video_file(name),
+                                    "isAudio": (not is_dir) and is_audio_file(name),
+                                    "mime": mime or "application/octet-stream",
+                                })
                             except OSError:
-                                st = entry.stat(follow_symlinks=False)
-                            is_dir = stat.S_ISDIR(st.st_mode)
-                            name = entry.name
-                            if name.startswith("$") and is_dir:
                                 continue
-                            mime, _ = mimetypes.guess_type(name)
-                            entries.append({
-                                "name": name,
-                                "path": entry.path,
-                                "isDir": is_dir,
-                                "size": 0 if is_dir else st.st_size,
-                                "mtime": int(st.st_mtime * 1000),
-                                "isVideo": (not is_dir) and is_video_file(name),
-                                "isAudio": (not is_dir) and is_audio_file(name),
-                                "mime": mime or "application/octet-stream",
-                            })
-                        except OSError:
-                            continue
-                entries.sort(key=lambda e: (not e["isDir"], e["name"].lower()))
+                    entries.sort(key=lambda e: (not e["isDir"], e["name"].lower()))
+                    with LIST_CACHE_LOCK:
+                        if len(LIST_CACHE) >= 128:
+                            oldest = min(LIST_CACHE.items(), key=lambda kv: kv[1][1])[0]
+                            LIST_CACHE.pop(oldest, None)
+                        LIST_CACHE[key] = (stamp, time.monotonic(), entries)
                 parent = os.path.dirname(target.rstrip("\\/"))
                 if not parent or os.path.normcase(parent) == os.path.normcase(target.rstrip("\\/")):
                     parent = ""
@@ -1364,14 +1407,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def _handle_upload(self, qs: dict[str, str]) -> None:
         folder = qs.get("path", "")
         name = os.path.basename(qs.get("name", "").strip())
-        if not folder or not os.path.isdir(folder):
-            send_json(self, 404, {"error": "Target folder not found"})
-            return
         if not is_path_allowed(folder):
             send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
             return
-        if not name:
-            send_json(self, 400, {"error": "Missing file name"})
+        if not os.path.isdir(folder):
+            send_json(self, 404, {"error": "Target folder not found"})
+            return
+        if not is_safe_name(name):
+            send_json(self, 400, {"error": "Invalid file name"})
             return
 
         dest = os.path.join(folder, name)
@@ -1387,7 +1430,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             send_json(self, 411, {"error": "Content-Length required"})
             return
         remaining = int(length_hdr)
-        tmp = dest + ".avtmp"
+        tmp = dest + f".{secrets.token_hex(4)}.avtmp"
+        if remaining < 0 or not is_path_allowed(dest) or not is_path_allowed(tmp):
+            send_json(self, 403, {"error": "Upload not allowed"})
+            return
         written = 0
         try:
             with open(tmp, "wb") as f:
@@ -1399,6 +1445,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
                     written += len(chunk)
             os.replace(tmp, dest)
+            invalidate_list_cache(folder)
             send_json(self, 200, {
                 "ok": True,
                 "path": dest,
@@ -1431,10 +1478,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 dev_id = self._device_id(qs)
+                tok = self._provided_token(qs)
                 with RUNTIME_LOCK:
-                    SESSIONS.pop(dev_id, None)
-                    ACTIVE_PRESENCE.pop(dev_id, None)
-                _close_device_sockets(dev_id)
+                    sess = SESSIONS.get(dev_id)
+                    mine = bool(sess and tok and hmac.compare_digest(tok, sess.get("token", "")))
+                    if mine:
+                        SESSIONS.pop(dev_id, None)
+                        ACTIVE_PRESENCE.pop(dev_id, None)
+                if sess and not mine:
+                    send_json(self, 401, {"error": "Not your session"})
+                    return
+                if mine:
+                    _close_device_sockets(dev_id)
                 _notify_state_change()
                 send_json(self, 200, {"ok": True})
                 return
@@ -1443,44 +1498,44 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if self._check_blocked(qs):
                     return
                 body = self._read_json()
-                code = str(body.get("code", "")).strip()
                 dev_id = str(body.get("deviceId") or self._device_id(qs)).strip()[:64]
                 dev_name = str(body.get("deviceName") or self._device_name(qs)).strip()[:64]
                 ip = self._client_ip()
                 mode = self._connection_mode()
 
-                with RUNTIME_LOCK:
-                    existing = SESSIONS.get(dev_id)
-                    if existing and (time.monotonic() - existing.get("last_seen", 0.0) > 45.0):
-                        SESSIONS.pop(dev_id, None)
-                        ACTIVE_PRESENCE.pop(dev_id, None)
-                        existing = None
-                    if existing and existing.get("authenticated") and not existing.get("revoked"):
-                        ex_mode = existing.get("mode") or "another method"
-                        send_json(self, 409, {
-                            "ok": False,
-                            "alreadyConnected": True,
-                            "mode": ex_mode,
-                            "error": f"Already connected via {ex_mode} — disconnect first",
-                        })
-                        return
+                secret = str(body.get("secret", "")).strip()
 
-                expected = CONFIG.pair_code
-
-                if not CONFIG.pair_required or not expected:
+                if not CONFIG.pair_required:
                     result = 0
                 elif self._is_usb_local():
-                    result = 0 if hmac.compare_digest(code, expected) else 1
+                    result = 0 if (secret and hmac.compare_digest(secret.encode(), PAIR_SECRET.encode())) else 1
                 else:
-                    result = check_code(ip, code)
+                    result = check_secret(ip, secret)
 
                 if result == 2:
-                    send_json(self, 429, {"ok": False, "error": "Too many wrong codes. Wait 10 minutes."})
+                    send_json(self, 429, {"ok": False, "error": "Too many failed pairing attempts. Wait 10 minutes."})
                 elif result == 0:
+                    with RUNTIME_LOCK:
+                        existing = SESSIONS.get(dev_id)
+                        if existing and (time.monotonic() - existing.get("last_seen", 0.0) > 45.0):
+                            SESSIONS.pop(dev_id, None)
+                            ACTIVE_PRESENCE.pop(dev_id, None)
+                            existing = None
+                        if existing and existing.get("authenticated") and not existing.get("revoked"):
+                            ex_mode = existing.get("mode") or "another method"
+                            send_json(self, 409, {
+                                "ok": False,
+                                "alreadyConnected": True,
+                                "mode": ex_mode,
+                                "error": f"Already connected via {ex_mode} — disconnect first",
+                            })
+                            return
+
                     tok = self._open_authenticated_session(dev_id, dev_name, ip, mode)
-                    # Rotate both Auth Code and Different Wi-Fi Connection Code after every successful pair
+                    # Rotate 256-bit QR secret immediately after every pair so spent QRs cannot be reused
                     if CONFIG.pair_required:
-                        CONFIG.rotate_code(force_conn_republish=True)
+                        rotate_pair_secret()
+                        _notify_state_change()
                     send_json(self, 200, {
                         "ok": True,
                         "pcId": CONFIG.pc_id,
@@ -1489,7 +1544,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "sessionToken": tok,
                     })
                 else:
-                    send_json(self, 403, {"ok": False, "error": "Wrong pairing code"})
+                    send_json(self, 403, {"ok": False, "error": "Scan the current QR code shown in AnyVideo PC Bridge."})
                 return
 
             if not self._require_auth(qs):
@@ -1501,26 +1556,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if route == "/api/mkdir":
                 parent = body.get("path", "")
                 name = os.path.basename(body.get("name", "").strip())
-                if not parent or not os.path.isdir(parent) or not name:
+                if not is_path_allowed(parent):
+                    send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
+                    return
+                if not os.path.isdir(parent) or not is_safe_name(name):
                     send_json(self, 400, {"error": "Invalid folder path or name"})
                     return
-                if not is_path_allowed(parent):
+                if not is_path_allowed(os.path.join(parent, name)):
                     send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
                     return
                 dest = os.path.join(parent, name)
                 os.makedirs(dest, exist_ok=True)
+                invalidate_list_cache(parent)
                 send_json(self, 200, {"ok": True, "path": dest})
             elif route == "/api/rename":
                 target = body.get("path", "")
                 new_name = os.path.basename(body.get("newName", "").strip())
-                if not target or not os.path.exists(target) or not new_name:
-                    send_json(self, 400, {"error": "Invalid path or new name"})
-                    return
-                if not is_path_allowed(target):
-                    send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
+                if not is_path_allowed(target) or not is_safe_delete_target(target):
+                    send_json(self, 403, {"error": "That item cannot be renamed"})
                     return
                 dest = os.path.join(os.path.dirname(target), new_name)
+                if not os.path.exists(target) or not is_safe_name(new_name) or os.path.exists(dest):
+                    send_json(self, 400, {"error": "Invalid path, name, or name already used"})
+                    return
                 os.rename(target, dest)
+                invalidate_list_cache(target)
                 send_json(self, 200, {"ok": True, "path": dest})
             else:
                 send_json(self, 404, {"error": "Unknown route"})
@@ -1535,17 +1595,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not self._require_auth(qs):
             return
         target = qs.get("path", "")
-        if not target or not os.path.exists(target):
-            send_json(self, 404, {"error": "Item not found"})
-            return
         if not is_path_allowed(target) or not is_safe_delete_target(target):
             send_json(self, 403, {"error": "Refusing to delete a protected root or unshared folder"})
+            return
+        if not os.path.exists(target):
+            send_json(self, 404, {"error": "Item not found"})
             return
         try:
             if os.path.isdir(target):
                 shutil.rmtree(target)
+                invalidate_list_cache()
             else:
                 os.remove(target)
+                invalidate_list_cache(target)
             send_json(self, 200, {"ok": True})
         except Exception as e:
             send_json(self, 500, {"error": str(e)})
@@ -1773,114 +1835,26 @@ def collect_remote_urls(port: int | None = None) -> list[str]:
         u = f"http://{ip}:{p}"
         if u not in urls:
             urls.append(u)
-    with RUNTIME_LOCK:
-        ext_ip = UPNP_STATUS.get("external_ip", "").strip()
-    if ext_ip:
-        u = f"http://{ext_ip}:{p}"
-        if u not in urls:
-            urls.append(u)
     return urls
 
 
-def _b64u_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+PAIR_SECRET: str = secrets.token_urlsafe(32)
 
 
-def encrypt_conn_payload(urls: list[str], pair_code: str, host: str = "") -> str:
-    """Encrypt remote endpoints using pair_code + random nonce (authenticated with HMAC-SHA256)."""
-    nonce = secrets.token_bytes(12)
-    code_bytes = pair_code.strip().encode("utf-8")
-    enc_key = hashlib.sha256(b"anyvideo-conn-enc-v1:" + code_bytes + b":" + nonce).digest()
-    mac_key = hashlib.sha256(b"anyvideo-conn-mac-v1:" + code_bytes + b":" + nonce).digest()
-    plain = json.dumps(
-        {"urls": urls, "host": host or socket.gethostname(), "pcId": CONFIG.pc_id},
-        ensure_ascii=False,
-    ).encode("utf-8")
-    stream = bytearray()
-    block_idx = 0
-    while len(stream) < len(plain):
-        stream.extend(hashlib.sha256(enc_key + struct.pack(">I", block_idx)).digest())
-        block_idx += 1
-    cipher = bytes(a ^ b for a, b in zip(plain, stream))
-    tag = hmac.new(mac_key, b"AV1" + nonce + cipher, hashlib.sha256).digest()[:16]
-    return f"AV1.{_b64u_encode(nonce)}.{_b64u_encode(tag)}.{_b64u_encode(cipher)}"
+def rotate_pair_secret() -> None:
+    global PAIR_SECRET
+    PAIR_SECRET = secrets.token_urlsafe(32)
 
 
-_LAST_CONN_SIG: tuple[tuple[str, ...], str] | None = None
-_CONN_SEQ = 0
-
-
-def _delete_paste_best_effort(slug: str) -> None:
-    if not slug:
-        return
-    try:
-        req = urllib.request.Request(f"https://paste.rs/{slug}", method="DELETE", headers={"User-Agent": "AnyVideo-PC-Bridge"})
-        urllib.request.urlopen(req, timeout=3).close()
-    except Exception:
-        pass
-
-
-def clear_conn_code() -> None:
-    global _LAST_CONN_SIG
-    with _CONN_CODE_LOCK:
-        old = CONN_CODE_STATUS.get("code", "")
-        _LAST_CONN_SIG = None
-        CONN_CODE_STATUS.update({"code": "", "state": "idle", "detail": ""})
-    if old:
-        threading.Thread(target=_delete_paste_best_effort, args=(old,), daemon=True).start()
-    _notify_state_change()
-
-
-def schedule_conn_code_publish(force: bool = False) -> None:
-    global _LAST_CONN_SIG, _CONN_SEQ
-    urls = collect_remote_urls(CONFIG.port)
-    code = CONFIG.pair_code
-    if not urls or not code:
-        clear_conn_code()
-        return
-    sig = (tuple(urls), code)
-    with _CONN_CODE_LOCK:
-        if not force and sig == _LAST_CONN_SIG and CONN_CODE_STATUS.get("state") in ("publishing", "ready"):
-            return
-        _LAST_CONN_SIG = sig
-        _CONN_SEQ += 1
-        my_seq = _CONN_SEQ
-        old_slug = CONN_CODE_STATUS.get("code", "")
-        CONN_CODE_STATUS.update({"code": "", "state": "publishing", "detail": "Creating Different Wi-Fi Connection Code…"})
-    _notify_state_change()
-
-    def worker() -> None:
-        if old_slug:
-            _delete_paste_best_effort(old_slug)
-        blob = encrypt_conn_payload(urls, code).encode("ascii")
-        try:
-            req = urllib.request.Request(
-                "https://paste.rs/",
-                data=blob,
-                method="POST",
-                headers={"User-Agent": "AnyVideo-PC-Bridge", "Content-Type": "text/plain"},
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                body = resp.read().decode("utf-8", "replace").strip()
-            slug = body.rstrip("/").rsplit("/", 1)[-1].strip()
-            if not slug or len(slug) > 24:
-                raise RuntimeError(f"Unexpected response: {body[:40]}")
-            with _CONN_CODE_LOCK:
-                if _CONN_SEQ != my_seq:
-                    return
-                CONN_CODE_STATUS.update({
-                    "code": slug,
-                    "state": "ready",
-                    "detail": "Enter this Connection Code + your 6-digit Auth Code on Android (no URL needed)",
-                })
-        except Exception as e:
-            with _CONN_CODE_LOCK:
-                if _CONN_SEQ != my_seq:
-                    return
-                CONN_CODE_STATUS.update({"code": "", "state": "error", "detail": f"Connection Code error: {str(e)[:80]}"})
-        _notify_state_change()
-
-    threading.Thread(target=worker, daemon=True).start()
+def pairing_token() -> str:
+    """Text shown as a QR code. Never uploaded anywhere."""
+    urls = [f"http://{ip}:{CONFIG.port}" for ip in local_lan_ips()]
+    urls += [u for u in collect_remote_urls() if u not in urls]
+    payload = json.dumps(
+        {"u": urls, "h": socket.gethostname(), "p": CONFIG.pc_id, "s": PAIR_SECRET},
+        separators=(",", ":"),
+    )
+    return "AV2." + base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
 
 def _set_tunnel_status(state: str, url: str = "", detail: str = "", bin_path: str = "") -> None:
@@ -1891,10 +1865,6 @@ def _set_tunnel_status(state: str, url: str = "", detail: str = "", bin_path: st
             "detail": detail,
             "bin": bin_path or TUNNEL_STATUS.get("bin", ""),
         })
-    if state == "running" and url:
-        schedule_conn_code_publish()
-    elif state in ("stopped", "error"):
-        schedule_conn_code_publish()
     _notify_state_change()
 
 
@@ -2080,10 +2050,9 @@ def ensure_windows_firewall_rule(port: int = DEFAULT_PORT) -> tuple[bool, str]:
 
 
 class BridgeController:
-    def __init__(self, host: str = "0.0.0.0", port: int = DEFAULT_PORT, pair_required: bool = True, enable_upnp: bool = True) -> None:
+    def __init__(self, host: str = "0.0.0.0", port: int = DEFAULT_PORT, pair_required: bool = True) -> None:
         self.host = host
         self.port = port
-        self.enable_upnp = enable_upnp
         CONFIG.pair_required = pair_required
         CONFIG.port = port
         self.stop_event = threading.Event()
@@ -2121,26 +2090,16 @@ class BridgeController:
 
         if self.host == "0.0.0.0":
             threading.Thread(target=udp_discovery_loop, args=(self.port, True, self.stop_event), daemon=True).start()
-            if self.enable_upnp and CONFIG.remote_enabled:
-                threading.Thread(target=ensure_upnp_mapping, args=(self.port,), daemon=True).start()
-            if tailscale_ips():
-                schedule_conn_code_publish()
+            threading.Thread(target=remove_old_upnp_mapping, args=(self.port,), daemon=True).start()
             if CONFIG.auto_tunnel:
                 start_remote_tunnel(self.port, auto_download=True)
 
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return True
 
-    def refresh_remote_mapping(self) -> None:
-        if self.host == "0.0.0.0" and CONFIG.remote_enabled:
-            threading.Thread(target=ensure_upnp_mapping, args=(self.port,), daemon=True).start()
-        else:
-            threading.Thread(target=remove_upnp_mapping, args=(self.port,), daemon=True).start()
-
     def stop(self) -> None:
         self.stop_event.set()
         stop_remote_tunnel()
-        clear_conn_code()
         with RUNTIME_LOCK:
             dev_ids = list(set(SESSIONS.keys()) | set(ACTIVE_STREAM_SOCKETS.keys()))
             SESSIONS.clear()
@@ -2154,8 +2113,6 @@ class BridgeController:
             except Exception:
                 pass
             self.server = None
-        if self.enable_upnp:
-            remove_upnp_mapping(self.port)
         if self.adb:
             try:
                 kwargs: dict = {"capture_output": True, "timeout": 3}

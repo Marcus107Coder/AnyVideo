@@ -1,35 +1,57 @@
 package com.example.nordplayer
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.text.Editable
-import android.text.InputFilter
-import android.text.InputType
-import android.text.TextWatcher
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.Image
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import android.util.Size
 import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
+import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
+import java.util.EnumMap
 import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
- * Unified single-page PC connection screen (USB, Same Wi-Fi, Different Wi-Fi).
- * - Always opens first so the user sees connected session devices or pairs manually.
- * - Keeps multiple paired devices logged in within CONNECTED DEVICES during the session until
- *   either the phone or PC disconnects / blocks them.
- * - Different Wi-Fi uses a short Connection Code + 6-digit Authorization Code (no URL typing).
- * - Scrollable and IME-safe when the keyboard opens.
+ * QR-Only unified PC connection screen (USB Cable, Same Wi-Fi, Different Wi-Fi / Remote Tunnel).
+ * - Automatically starts a lightweight embedded Camera2 + ZXing QR scanner on open.
+ * - Immediately pauses and releases Camera2 hardware when leaving or when a QR succeeds.
+ * - Deduplicates USB Cable (127.0.0.1) + USB Tethering (RNDIS) into one USB entry per PC.
  */
 @SuppressLint("ViewConstructor")
 class PcConnectView(
@@ -37,11 +59,11 @@ class PcConnectView(
     private val client: PcBridgeClient,
     private val onConnected: (host: String, needsCode: Boolean) -> Unit,
     private val onClose: () -> Unit,
-    private val onDisconnectedPc: (url: String, reason: String) -> Unit = { _, _ -> }
+    private val onDisconnectedPc: (url: String, reason: String) -> Unit = { _, _ -> },
+    private val onRequestCameraPermission: () -> Unit = {}
 ) : LinearLayout(context) {
 
     private var discovered = listOf<DiscoveredPc>()
-    private var selectedChoice: DiscoveredPc? = null
     private val connectedBox = LinearLayout(context).apply { orientation = VERTICAL }
     private val connectedHeader = label("CONNECTED DEVICES (THIS SESSION)", 11.5f).apply {
         typeface = Typeface.DEFAULT_BOLD
@@ -60,16 +82,39 @@ class PcConnectView(
         setPadding(dp(12), dp(10), dp(12), dp(10))
     }
     private val connectStatus = label("", 12.5f).apply {
-        setTextColor(Color.rgb(255, 130, 145))
+        setTextColor(Color.rgb(206, 126, 255))
         visibility = View.GONE
         setPadding(dp(2), dp(8), dp(2), 0)
     }
 
     private lateinit var scrollView: ScrollView
-    private lateinit var connectBtn: TextView
+    private lateinit var cameraTexture: TextureView
+    private lateinit var cameraPermOverlay: LinearLayout
+    private lateinit var cameraHintLabel: TextView
+    private lateinit var cameraToggleBtn: TextView
 
     private val prefs = context.getSharedPreferences("player_ui", Context.MODE_PRIVATE)
     private var trueBlack = prefs.getBoolean("true_black_oled", true)
+
+    // Embedded Camera2 + ZXing state
+    private val cameraLock = Any()
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var previewSize: Size = Size(640, 480)
+    private var sensorOrientation = 90
+    @Volatile private var wantCameraActive = false
+    @Volatile private var qrHandlingBusy = false
+    @Volatile private var lastDecodeMs = 0L
+    private var lastCameraStateLog = ""
+
+    private val qrReader = QRCodeReader()
+    private val qrHints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
+        put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
+        put(DecodeHintType.TRY_HARDER, true)
+    }
 
     fun applyTheme(isTrueBlack: Boolean) {
         trueBlack = isTrueBlack
@@ -79,64 +124,8 @@ class PcConnectView(
     private fun cardBg(alphaColor: Int, radiusDp: Int = 14, strokeColor: Int = 0x26FFFFFF): GradientDrawable =
         rounded(if (trueBlack) Color.BLACK else alphaColor, radiusDp, strokeColor)
 
-    private val diffConnCodeInput = EditText(context).apply {
-        hint = "Connection Code (only for Different Wi-Fi)"
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        imeOptions = EditorInfo.IME_ACTION_NEXT
-        textSize = 15f
-        typeface = Typeface.MONOSPACE
-        setTextColor(Color.WHITE)
-        setHintTextColor(0x66FFFFFF)
-        setSingleLine(true)
-        setPadding(dp(14), dp(11), dp(14), dp(11))
-        background = rounded(Color.BLACK, 12, 0x38FFFFFF)
-        addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                if (!s.isNullOrBlank() && selectedChoice != null) {
-                    selectedChoice = null
-                    renderChoiceList()
-                }
-                connectStatus.visibility = View.GONE
-            }
-        })
-        setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) scrollToManualForm()
-        }
-    }
-
-    private val pairCodeInput = EditText(context).apply {
-        hint = "Enter 6-digit code"
-        inputType = InputType.TYPE_CLASS_NUMBER
-        imeOptions = EditorInfo.IME_ACTION_DONE
-        filters = arrayOf(InputFilter.LengthFilter(6))
-        textSize = 18f
-        typeface = Typeface.MONOSPACE
-        gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
-        setHintTextColor(0x66FFFFFF)
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        background = rounded(Color.BLACK, 12, 0x66B026FF)
-        addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                connectStatus.visibility = View.GONE
-            }
-        })
-        setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) scrollToManualForm()
-        }
-        setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                handleManualConnect()
-                true
-            } else {
-                false
-            }
-        }
-    }
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     init {
         orientation = VERTICAL
@@ -151,13 +140,16 @@ class PcConnectView(
                 background = rounded(0x18FFFFFF, 22, 0x22FFFFFF)
                 setPadding(dp(9), dp(9), dp(9), dp(9))
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setOnClickListener { onClose() }
+                setOnClickListener {
+                    stopCameraScanner()
+                    onClose()
+                }
             }
             addView(back, LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
             val titles = LinearLayout(context).apply {
                 orientation = VERTICAL
                 addView(label("Connect to PC", 22f).apply { typeface = Typeface.DEFAULT_BOLD })
-                addView(label("Open a connected PC, or pair a new one with code", 12f).apply { alpha = 0.65f })
+                addView(label("Point camera at the QR code in AnyVideo PC Bridge", 12f).apply { alpha = 0.65f })
             }
             addView(titles, LayoutParams(0, -2, 1f))
             val refresh = label("Scan", 13f).apply {
@@ -166,10 +158,10 @@ class PcConnectView(
                 setPadding(dp(12), dp(7), dp(12), dp(7))
                 background = rounded(0x289E2BFF, 18, 0x66CE7EFF)
                 setOnClickListener {
-                    hideKeyboard()
                     scrollView.smoothScrollTo(0, 0)
                     verifySavedSessionsAlive()
                     startScan()
+                    resumeCameraIfVisible()
                 }
             }
             addView(refresh)
@@ -182,54 +174,118 @@ class PcConnectView(
             setPadding(0, 0, 0, dp(20))
         }
 
-        // 0. Saved Connected Devices in the current session (above connection choices)
+        // 0. Saved Connected Devices in the current session
         content.addView(connectedHeader)
         content.addView(connectedBox, LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
-        // 1. Available Connections (USB & Same Wi-Fi)
-        content.addView(label("1. CHOOSE CONNECTION (USB / SAME WI-FI)", 11.5f).apply {
+        // 1. Live Embedded QR Scanner Card (QR-only pairing)
+        val qrHeaderRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(8))
+            addView(label("SCAN PC QR CODE (USB / WI-FI / REMOTE)", 11.5f).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(206, 126, 255))
+            }, LayoutParams(0, -2, 1f))
+            cameraToggleBtn = label("Pause Camera", 11.5f).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.rgb(206, 126, 255))
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                background = rounded(0x229E2BFF, 12, 0x55CE7EFF)
+                setOnClickListener {
+                    if (wantCameraActive) {
+                        stopCameraScanner()
+                        cameraHintLabel.text = "Camera paused — tap Resume Camera to scan QR"
+                    } else {
+                        qrHandlingBusy = false
+                        connectStatus.visibility = View.GONE
+                        startCameraScanner()
+                    }
+                }
+            }
+            addView(cameraToggleBtn)
+        }
+        content.addView(qrHeaderRow)
+
+        val qrCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = cardBg(0x16FFFFFF, 16, 0x44CE7EFF)
+        }
+
+        cameraTexture = TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    if (wantCameraActive && visibility == View.VISIBLE) {
+                        openCameraInternal()
+                    }
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    configurePreviewTransform(w, h)
+                }
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    closeCameraHardwareOnly()
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+
+        val reticle = View(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), 0xAA2EE59D.toInt())
+                cornerRadius = dp(14).toFloat()
+            }
+        }
+
+        val grantBtn = label("Allow Camera Access", 13.5f).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            background = rounded(0xFF9E2BFF.toInt(), 14, 0xFFCE7EFF.toInt())
+            setOnClickListener { onRequestCameraPermission() }
+        }
+        cameraPermOverlay = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xDD000000.toInt())
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            addView(label("Camera permission required for QR pairing", 13.5f).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(10))
+            })
+            addView(grantBtn)
+            visibility = View.GONE
+        }
+
+        val camViewport = FrameLayout(context).apply {
+            background = rounded(Color.BLACK, 14, 0x55CE7EFF)
+            clipToOutline = true
+            addView(cameraTexture, FrameLayout.LayoutParams(-1, -1))
+            addView(reticle, FrameLayout.LayoutParams(dp(164), dp(164), Gravity.CENTER))
+            addView(cameraPermOverlay, FrameLayout.LayoutParams(-1, -1))
+        }
+        qrCard.addView(camViewport, LayoutParams(-1, dp(224)))
+
+        cameraHintLabel = label("Starting camera scanner…", 12.5f).apply {
+            alpha = 0.8f
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(9), dp(4), dp(2))
+        }
+        qrCard.addView(cameraHintLabel)
+        qrCard.addView(connectStatus, LayoutParams(-1, -2))
+        content.addView(qrCard, LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+
+        // 2. Discovered PCs (USB & Same Wi-Fi, deduplicated)
+        content.addView(label("DISCOVERED PCS ON USB / SAME WI-FI", 11.5f).apply {
             typeface = Typeface.DEFAULT_BOLD
             alpha = 0.55f
             setPadding(dp(2), dp(2), 0, dp(8))
         })
         content.addView(scanStatus)
-        content.addView(nearbyBox, LayoutParams(-1, -2))
-
-        // 2. Single On-Page Different Wi-Fi Connection Code + 6-Digit Authorization Code Card
-        content.addView(label("2. CONNECT MANUALLY", 11.5f).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            alpha = 0.55f
-            setPadding(dp(2), dp(12), 0, dp(8))
-        })
-        val pairCard = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = cardBg(0x16FFFFFF, 16, 0x33FFFFFF)
-
-            addView(label("Different Wi-Fi Connection Code (leave empty for USB / Same Wi-Fi):", 12f).apply {
-                alpha = 0.72f
-                setPadding(0, 0, 0, dp(6))
-            })
-            addView(diffConnCodeInput, LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-
-            addView(label("6-Digit Authorization Code from AnyVideo PC Bridge:", 12f).apply {
-                alpha = 0.72f
-                setPadding(0, 0, 0, dp(6))
-            })
-            addView(pairCodeInput, LayoutParams(-1, -2))
-            addView(connectStatus, LayoutParams(-1, -2))
-
-            connectBtn = label("Connect", 15f).apply {
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                background = rounded(0xFF9E2BFF.toInt(), 12, 0xFFCE7EFF.toInt())
-                setOnClickListener { handleManualConnect() }
-            }
-            addView(connectBtn, LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        }
-        content.addView(pairCard, LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+        content.addView(nearbyBox, LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
 
         // 3. Speed Check
         content.addView(optionCard(
@@ -246,34 +302,15 @@ class PcConnectView(
             isVerticalScrollBarEnabled = true
             isFillViewport = true
             addView(content, LayoutParams(-1, -2))
-            addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-                val newH = bottom - top
-                val oldH = oldBottom - oldTop
-                if (newH > 0 && newH < oldH && (diffConnCodeInput.hasFocus() || pairCodeInput.hasFocus())) {
-                    scrollToManualForm()
-                }
-            }
         }
         addView(scrollView, LayoutParams(-1, 0, 1f))
         renderConnectedPcs()
     }
 
-    private fun hideKeyboard() {
-        clearFocus()
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(windowToken, 0)
+    override fun onDetachedFromWindow() {
+        stopCameraScanner()
+        super.onDetachedFromWindow()
     }
-
-    private fun scrollToManualForm() {
-        scrollView.postDelayed({
-            if (::connectBtn.isInitialized) {
-                val targetY = (connectBtn.bottom + (connectBtn.parent as? View)?.top.orZero() - scrollView.height + dp(28)).coerceAtLeast(0)
-                scrollView.smoothScrollTo(0, targetY)
-            }
-        }, 180)
-    }
-
-    private fun Int?.orZero(): Int = this ?: 0
 
     fun setBottomSpace(px: Int) {
         scrollView.clipToPadding = false
@@ -286,11 +323,27 @@ class PcConnectView(
         renderBlockedPcs()
     }
 
+    fun onCameraPermissionResult(granted: Boolean) {
+        if (visibility != View.VISIBLE) return
+        if (granted) {
+            cameraPermOverlay.visibility = View.GONE
+            startCameraScanner()
+        } else {
+            wantCameraActive = false
+            cameraToggleBtn.text = "Retry Camera"
+            cameraPermOverlay.visibility = View.VISIBLE
+            cameraHintLabel.text = "Camera permission needed — allow Camera access to scan PC QR"
+        }
+    }
+
+    fun resumeCameraIfVisible() {
+        if (visibility == View.VISIBLE && !qrHandlingBusy) {
+            startCameraScanner()
+        }
+    }
+
     fun showAndScan(preFound: List<DiscoveredPc> = emptyList()) {
-        // Never auto-open browser or pre-fill codes on Scan/Open
-        pairCodeInput.setText("")
-        diffConnCodeInput.setText("")
-        selectedChoice = null
+        qrHandlingBusy = false
         connectStatus.visibility = View.GONE
         renderConnectedPcs()
         verifySavedSessionsAlive()
@@ -304,6 +357,268 @@ class PcConnectView(
             nearbyBox.removeAllViews()
             startScan()
         }
+        startCameraScanner()
+    }
+
+    fun startCameraScanner() {
+        if (visibility != View.VISIBLE) return
+        if (!hasCameraPermission()) {
+            wantCameraActive = false
+            cameraPermOverlay.visibility = View.VISIBLE
+            cameraToggleBtn.text = "Enable Camera"
+            cameraHintLabel.text = "Grant Camera permission to scan the PC QR code"
+            onRequestCameraPermission()
+            return
+        }
+        cameraPermOverlay.visibility = View.GONE
+        wantCameraActive = true
+        cameraToggleBtn.text = "Pause Camera"
+        cameraHintLabel.text = "Align the PC QR code inside the frame"
+        if (cameraTexture.isAvailable) {
+            openCameraInternal()
+        }
+    }
+
+    fun stopCameraScanner() {
+        wantCameraActive = false
+        if (::cameraToggleBtn.isInitialized) cameraToggleBtn.text = "Resume Camera"
+        closeCameraHardwareOnly()
+    }
+
+    private fun ensureCameraThread(): Handler {
+        synchronized(cameraLock) {
+            val cur = cameraThread
+            val ch = cameraHandler
+            if (cur != null && cur.isAlive && ch != null) return ch
+            val ht = HandlerThread("AnyVideoQrCam").apply { start() }
+            val h = Handler(ht.looper)
+            cameraThread = ht
+            cameraHandler = h
+            return h
+        }
+    }
+
+    private fun closeCameraHardwareOnly() {
+        synchronized(cameraLock) {
+            try {
+                captureSession?.close()
+            } catch (_: Exception) {
+            }
+            captureSession = null
+            try {
+                cameraDevice?.close()
+            } catch (_: Exception) {
+            }
+            cameraDevice = null
+            try {
+                imageReader?.close()
+            } catch (_: Exception) {
+            }
+            imageReader = null
+            try {
+                cameraThread?.quitSafely()
+            } catch (_: Exception) {
+            }
+            cameraThread = null
+            cameraHandler = null
+        }
+        if (lastCameraStateLog != "closed") {
+            lastCameraStateLog = "closed"
+            Log.i("AnyVideo", "qr Camera2 released")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraInternal() {
+        if (!wantCameraActive || !hasCameraPermission() || visibility != View.VISIBLE) return
+        synchronized(cameraLock) {
+            if (cameraDevice != null) return
+        }
+        try {
+            val mgr = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            var backId: String? = null
+            for (id in mgr.cameraIdList) {
+                val cc = mgr.getCameraCharacteristics(id)
+                if (cc.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                    backId = id
+                    sensorOrientation = cc.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                    break
+                }
+            }
+            val camId = backId ?: mgr.cameraIdList.firstOrNull()
+            if (camId == null) {
+                post { cameraHintLabel.text = "No camera hardware detected" }
+                return
+            }
+            if (backId == null) {
+                sensorOrientation = mgr.getCameraCharacteristics(camId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            }
+            val map = mgr.getCameraCharacteristics(camId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+            previewSize = sizes
+                .filter { it.width in 480..1280 && it.height in 360..960 }
+                .minByOrNull { kotlin.math.abs(it.width * it.height - 640 * 480) }
+                ?: sizes.firstOrNull()
+                ?: Size(640, 480)
+
+            val handler = ensureCameraThread()
+            val reader = ImageReader.newInstance(previewSize.width, previewSize.height, ImageFormat.YUV_420_888, 2).apply {
+                setOnImageAvailableListener({ r ->
+                    val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+                    try {
+                        processCameraFrame(img)
+                    } finally {
+                        try { img.close() } catch (_: Exception) { }
+                    }
+                }, handler)
+            }
+            synchronized(cameraLock) { imageReader = reader }
+
+            mgr.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(dev: CameraDevice) {
+                    val active = synchronized(cameraLock) {
+                        if (!wantCameraActive || visibility != View.VISIBLE || !cameraTexture.isAvailable) {
+                            false
+                        } else {
+                            cameraDevice = dev
+                            true
+                        }
+                    }
+                    if (!active) {
+                        try { dev.close() } catch (_: Exception) {}
+                        return
+                    }
+                    lastCameraStateLog = "opened"
+                    Log.i("AnyVideo", "qr Camera2 opened (${previewSize.width}x${previewSize.height})")
+                    post { configurePreviewTransform(cameraTexture.width, cameraTexture.height) }
+                    createCaptureSession(dev, reader, handler)
+                }
+
+                override fun onDisconnected(dev: CameraDevice) {
+                    try { dev.close() } catch (_: Exception) {}
+                    closeCameraHardwareOnly()
+                }
+
+                override fun onError(dev: CameraDevice, error: Int) {
+                    try { dev.close() } catch (_: Exception) {}
+                    closeCameraHardwareOnly()
+                    post { cameraHintLabel.text = "Camera error ($error) — tap Resume Camera" }
+                }
+            }, handler)
+        } catch (e: Exception) {
+            Log.w("AnyVideo", "qr Camera2 open failed: ${e.message}")
+            post { cameraHintLabel.text = "Could not start camera: ${e.message}" }
+        }
+    }
+
+    private fun createCaptureSession(dev: CameraDevice, reader: ImageReader, handler: Handler) {
+        val st = cameraTexture.surfaceTexture ?: return
+        st.setDefaultBufferSize(previewSize.width, previewSize.height)
+        val previewSurface = Surface(st)
+        val analysisSurface = reader.surface
+        try {
+            val reqBuilder = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(previewSurface)
+                addTarget(analysisSurface)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+            @Suppress("DEPRECATION")
+            dev.createCaptureSession(listOf(previewSurface, analysisSurface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    synchronized(cameraLock) {
+                        if (!wantCameraActive || cameraDevice !== dev) {
+                            try { session.close() } catch (_: Exception) {}
+                            return
+                        }
+                        captureSession = session
+                    }
+                    try {
+                        session.setRepeatingRequest(reqBuilder.build(), null, handler)
+                    } catch (_: Exception) {
+                    }
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    post { cameraHintLabel.text = "Camera preview configuration failed" }
+                }
+            }, handler)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun configurePreviewTransform(viewW: Int, viewH: Int) {
+        if (viewW <= 0 || viewH <= 0 || !::cameraTexture.isInitialized) return
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        val rot = if (Build.VERSION.SDK_INT >= 30) context.display?.rotation ?: Surface.ROTATION_0
+        else wm.defaultDisplay.rotation
+        val m = Matrix()
+        val cx = viewW / 2f
+        val cy = viewH / 2f
+        val bufW = previewSize.height.toFloat()
+        val bufH = previewSize.width.toFloat()
+        val scale = maxOf(viewW / bufW, viewH / bufH)
+        m.setScale(bufW * scale / viewW, bufH * scale / viewH, cx, cy)
+        if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
+            m.postRotate(90f * (rot - 2), cx, cy)
+        }
+        cameraTexture.setTransform(m)
+    }
+
+    private fun processCameraFrame(img: Image) {
+        if (!wantCameraActive || qrHandlingBusy) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDecodeMs < 140L) return
+        lastDecodeMs = now
+
+        val yPlane = img.planes.firstOrNull() ?: return
+        val w = img.width
+        val h = img.height
+        val buf = yPlane.buffer
+        val rowStride = yPlane.rowStride
+        val yBytes = ByteArray(w * h)
+        if (rowStride == w) {
+            buf.get(yBytes, 0, yBytes.size)
+        } else {
+            val rowBuf = ByteArray(rowStride)
+            for (r in 0 until h) {
+                buf.position(r * rowStride)
+                val copyLen = minOf(w, buf.remaining())
+                buf.get(rowBuf, 0, rowLen(r, h, rowStride, w, copyLen))
+                System.arraycopy(rowBuf, 0, yBytes, r * w, w)
+            }
+        }
+
+        val text = decodeQrLuminance(yBytes, w, h) ?: return
+        if (!text.startsWith("AV2.")) return
+        qrHandlingBusy = true
+        post {
+            stopCameraScanner()
+            cameraHintLabel.text = "QR scanned — connecting…"
+            connectByToken(text)
+        }
+    }
+
+    private fun rowLen(r: Int, h: Int, rowStride: Int, w: Int, rem: Int): Int =
+        if (r == h - 1) minOf(w, rem) else minOf(rowStride, rem)
+
+    internal fun decodeQrLuminance(yData: ByteArray, w: Int, h: Int): String? {
+        fun tryDecode(src: PlanarYUVLuminanceSource): String? {
+            qrReader.reset()
+            return try {
+                qrReader.decode(BinaryBitmap(HybridBinarizer(src)), qrHints).text
+            } catch (_: Exception) {
+                try {
+                    qrReader.reset()
+                    qrReader.decode(BinaryBitmap(GlobalHistogramBinarizer(src)), qrHints).text
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        val primary = PlanarYUVLuminanceSource(yData, w, h, 0, 0, w, h, false)
+        return tryDecode(primary)
     }
 
     private fun verifySavedSessionsAlive() {
@@ -322,9 +637,7 @@ class PcConnectView(
                 val res = client.pingUrl(s.url, if (isRemote) 4000 else 2000)
                 val loggedOut = res.blockedByPc || res.disconnectedByPc || (res.ok && res.pairRequired && !res.authenticated)
                 if (loggedOut || !res.ok) {
-                    if (loggedOut) {
-                        client.clearSessionToken(s.url)
-                    }
+                    if (loggedOut) client.clearSessionToken(s.url)
                     client.forgetConnectedPc(s.url)
                     changed = true
                 }
@@ -409,15 +722,23 @@ class PcConnectView(
             showInlineError("${s.host} is blocked. Unblock it below.")
             return
         }
+        stopCameraScanner()
         connectStatus.text = "Opening ${s.host} (${s.modeLabel})…"
         connectStatus.setTextColor(Color.rgb(46, 229, 157))
         connectStatus.visibility = View.VISIBLE
         thread {
             val isRemote = s.url.startsWith("https://")
-            val res = client.pingUrl(s.url, if (isRemote) 7000 else 2000)
+            var res = client.pingUrl(s.url, if (isRemote) 7000 else 2000)
+            var activeUrl = s.url
+            if (!res.ok && !res.blockedByPc && !res.disconnectedByPc) {
+                client.failoverSessionUrl(s.url)?.let { rec ->
+                    res = rec
+                    activeUrl = client.baseUrl
+                }
+            }
             if (res.ok && (!res.pairRequired || res.authenticated)) {
-                client.baseUrl = s.url
-                client.rememberConnectedPc(s.url, res.host.ifEmpty { s.host }, s.modeLabel)
+                client.baseUrl = activeUrl
+                client.rememberConnectedPc(activeUrl, res.host.ifEmpty { s.host }, s.modeLabel, res.pcId.ifEmpty { s.pcId }, s.fallbackUrls)
                 post {
                     connectStatus.visibility = View.GONE
                     onConnected(res.host.ifEmpty { s.host }, false)
@@ -429,13 +750,13 @@ class PcConnectView(
                 }
                 post {
                     renderConnectedPcs()
-                    connectStatus.setTextColor(Color.rgb(255, 130, 145))
                     val reason = when {
                         res.blockedByPc -> "${s.host} blocked this phone"
-                        !res.ok -> "${s.host} (${s.modeLabel}) went offline — reconnect below"
-                        else -> "${s.host} disconnected — re-enter 6-digit code below"
+                        !res.ok -> "${s.host} (${s.modeLabel}) went offline — scan QR to reconnect"
+                        else -> "${s.host} disconnected — scan current QR to pair"
                     }
                     showInlineError(reason)
+                    startCameraScanner()
                 }
             }
         }
@@ -491,7 +812,7 @@ class PcConnectView(
             var lanDone = false
 
             fun publishPartial() {
-                val combined = synchronized(lock) { usbList + lanList }
+                val combined = synchronized(lock) { PcBridgeClient.deduplicateDiscoveredPcs(usbList + lanList) }
                 post {
                     renderDiscovered(combined, scanning = !(usbDone && lanDone))
                 }
@@ -505,7 +826,14 @@ class PcConnectView(
                 }
                 synchronized(lock) {
                     if (usb.ok && !client.isPcBlocked(PcBridgeClient.DEFAULT_URL, usb.host)) {
-                        usbList += DiscoveredPc(usb.host.ifEmpty { "PC" }, PcBridgeClient.DEFAULT_URL, "USB Cable", "", usb.pcId)
+                        usbList += DiscoveredPc(
+                            host = usb.host.ifEmpty { "PC" },
+                            url = PcBridgeClient.DEFAULT_URL,
+                            label = "USB Cable",
+                            quickId = "",
+                            pcId = usb.pcId,
+                            instanceId = usb.instanceId
+                        )
                     }
                     usbDone = true
                 }
@@ -525,119 +853,50 @@ class PcConnectView(
 
     private fun renderDiscovered(list: List<DiscoveredPc>, scanning: Boolean = false) {
         discovered = list
-        if (selectedChoice != null && list.none { it.url == selectedChoice?.url }) {
-            selectedChoice = null
-        }
         renderChoiceList(scanning)
     }
 
     private fun renderChoiceList(scanning: Boolean = false) {
         nearbyBox.removeAllViews()
         val available = discovered.filterNot { client.isPcAlreadyConnected(it.pcId, it.host, it.url) }
-        if (selectedChoice != null && available.none { it.url == selectedChoice?.url }) {
-            selectedChoice = null
-        }
         if (available.isEmpty()) {
             if (!scanning) {
                 scanStatus.text = if (client.savedConnectedPcs().isNotEmpty()) {
-                    "No PCs found"
+                    "No other PCs found"
                 } else {
-                    "PC app is not running — run AnyVideo PC Bridge (.exe on Windows / App on Linux) on your PC, then tap Scan."
+                    "PC app is not running — run AnyVideo PC Bridge on your PC, then tap Scan."
                 }
-                scanStatus.visibility = View.VISIBLE
-            } else if (client.savedConnectedPcs().isNotEmpty()) {
-                // Results are already shown above cleanly; hide noisy spinner while LAN finishes
-                scanStatus.text = "No PCs found"
                 scanStatus.visibility = View.VISIBLE
             }
             return
         }
         scanStatus.visibility = View.GONE
         for (pc in available) {
-            val isSelected = selectedChoice?.url == pc.url
-            val subtitle = buildString {
-                append(pc.label)
-                append("  •  ")
-                append(if (isSelected) "Selected (enter code below)" else "Tap to select")
-            }
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = if (isSelected) {
-                    rounded(0x289E2BFF, 14, 0xFFCE7EFF.toInt())
-                } else {
-                    cardBg(0x1CFFFFFF, 14, 0x33FFFFFF)
-                }
+                background = cardBg(0x16FFFFFF, 14, 0x26FFFFFF)
+
                 val icon = label(if (pc.label.contains("USB")) "🔌" else "💻", 20f).apply {
                     gravity = Gravity.CENTER
                 }
                 addView(icon, LayoutParams(dp(36), dp(36)))
                 val col = LinearLayout(context).apply {
                     orientation = VERTICAL
-                    setPadding(dp(12), 0, dp(8), 0)
-                    addView(label(pc.host, 15f).apply {
-                        typeface = Typeface.DEFAULT_BOLD
-                        setTextColor(if (isSelected) Color.rgb(220, 160, 255) else Color.WHITE)
-                    })
-                    addView(label(subtitle, 12f).apply { alpha = 0.78f })
+                    setPadding(dp(12), 0, 0, 0)
+                    addView(label(pc.host, 15f).apply { typeface = Typeface.DEFAULT_BOLD })
+                    addView(label("${pc.label}  •  Ready — scan QR above to pair", 12f).apply { alpha = 0.72f })
                 }
                 addView(col, LayoutParams(0, -2, 1f))
-                val badge = label(if (isSelected) "Selected" else "Select", 12f).apply {
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.WHITE)
-                    setPadding(dp(10), dp(5), dp(10), dp(5))
-                    background = rounded(if (isSelected) 0xFF9E2BFF.toInt() else 0x18FFFFFF, 12)
-                }
-                addView(badge)
                 setOnClickListener {
-                    selectedChoice = pc
-                    if (diffConnCodeInput.text.isNotEmpty()) diffConnCodeInput.setText("")
-                    connectStatus.visibility = View.GONE
-                    renderChoiceList()
-                    scrollToManualForm()
+                    scrollView.smoothScrollTo(0, 0)
+                    cameraHintLabel.text = "Point camera at the QR code on ${pc.host}"
+                    resumeCameraIfVisible()
                 }
             }
             nearbyBox.addView(card, LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         }
-    }
-
-    private fun handleManualConnect() {
-        hideKeyboard()
-        val code = pairCodeInput.text.toString().trim()
-        if (code.length != 6) {
-            val msg = if (code.isEmpty()) {
-                "Enter the 6-digit code shown on your PC"
-            } else {
-                "Enter all 6 digits of the authorization code"
-            }
-            showInlineError(msg)
-            pairCodeInput.requestFocus()
-            return
-        }
-
-        val remoteCode = diffConnCodeInput.text.toString().trim()
-        if (remoteCode.isNotEmpty()) {
-            connectByConnectionCode(remoteCode, code)
-            return
-        }
-
-        val chosen = selectedChoice
-        if (chosen == null) {
-            val available = discovered.filterNot { client.isPcAlreadyConnected(it.pcId, it.host, it.url) }
-            val msg = if (available.isEmpty()) {
-                if (client.savedConnectedPcs().isNotEmpty()) {
-                    "Already connected above — tap Open or enter Connection Code for another PC"
-                } else {
-                    "No PC selected — tap Scan after starting PC Bridge, or enter Connection Code for Different Wi-Fi"
-                }
-            } else {
-                "Select a PC above, or enter Connection Code for Different Wi-Fi"
-            }
-            showInlineError(msg)
-            return
-        }
-        connectTarget(chosen.url, code, chosen.host, chosen.label, chosen.pcId)
     }
 
     private fun showInlineError(msg: String) {
@@ -648,8 +907,8 @@ class PcConnectView(
     }
 
     private fun runSpeedCheck() {
-        val target = selectedChoice?.url
-            ?: client.savedConnectedPcs().firstOrNull()?.url
+        val target = client.savedConnectedPcs().firstOrNull()?.url
+            ?: discovered.firstOrNull()?.url
         if (target != null) client.baseUrl = target
         Toast.makeText(context, "Measuring speed…", Toast.LENGTH_SHORT).show()
         thread {
@@ -657,22 +916,24 @@ class PcConnectView(
                 val mbps = client.measureSpeedMbps(24)
                 String.format(Locale.US, "Speed: %.1f Mbps (%.1f MB/s)", mbps, mbps / 8.0)
             } catch (e: Exception) {
-                "Pair & connect to a PC first to test speed (${e.message})"
+                "Pair & connect via QR first to test speed (${e.message})"
             }
             post { Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
         }
     }
 
-    private fun connectByConnectionCode(connCode: String, authCode: String) {
-        connectStatus.text = "Looking up Different Wi-Fi Connection Code…"
-        connectStatus.setTextColor(Color.rgb(255, 200, 70))
+    private fun connectByToken(token: String) {
+        connectStatus.text = "Connecting via QR…"
+        connectStatus.setTextColor(Color.rgb(206, 126, 255))
         connectStatus.visibility = View.VISIBLE
 
         thread {
-            val resolved = client.resolveConnectionCode(connCode, authCode)
+            val resolved = client.parsePairingToken(token)
             if (resolved.error != null || resolved.urls.isEmpty()) {
                 post {
-                    showInlineError(resolved.error ?: "Invalid Connection Code")
+                    qrHandlingBusy = false
+                    showInlineError(resolved.error ?: "Invalid QR code")
+                    startCameraScanner()
                 }
                 return@thread
             }
@@ -681,59 +942,94 @@ class PcConnectView(
                 val existing = client.findSavedSessionForPc(resolved.pcId, resolved.host, resolved.urls.first())
                 if (existing != null) {
                     post {
+                        qrHandlingBusy = false
                         showInlineError("Already connected to ${existing.host} (${existing.modeLabel}) — tap Open or Disconnect above")
                     }
                     return@thread
                 }
             }
 
-            var lastErr = "Cannot reach PC over Different Wi-Fi — verify Connection Code & Remote Tunnel is active on PC"
-            for (candidateUrl in resolved.urls) {
+            // Build ordered transport list: prefer USB Cable (127.0.0.1 if pcId matches) -> USB Tethering / LAN -> Different Wi-Fi Tunnel
+            val candidates = linkedSetOf<String>()
+            val usbPing = if (!client.isPcBlocked(PcBridgeClient.DEFAULT_URL)) {
+                client.pingUrl(PcBridgeClient.DEFAULT_URL, 900, sendToken = false)
+            } else {
+                PcPing(false)
+            }
+            if (usbPing.ok && (resolved.pcId.isBlank() || usbPing.pcId.equals(resolved.pcId, ignoreCase = true))) {
+                candidates += PcBridgeClient.DEFAULT_URL
+            }
+            discovered.filter { resolved.pcId.isBlank() || it.pcId.equals(resolved.pcId, ignoreCase = true) }
+                .forEach { d ->
+                    candidates += d.url
+                    candidates.addAll(d.fallbackUrls)
+                }
+            candidates.addAll(resolved.urls)
+
+            var lastErr = "Cannot reach ${resolved.host.ifEmpty { "PC" }}. Ensure PC Bridge is running; for Different Wi-Fi, start Remote Tunnel."
+            for (candidateUrl in candidates) {
                 if (client.isPcBlocked(candidateUrl)) {
                     lastErr = "This PC is blocked on your phone. Unblock it below."
                     continue
                 }
-                var res = client.pingUrl(candidateUrl, 8000)
-                if (!res.ok && !res.blockedByPc && !res.disconnectedByPc) {
+                val isUsb = candidateUrl.contains("127.0.0.1")
+                val isRemote = candidateUrl.startsWith("https://") || candidateUrl.startsWith("http://100.")
+                val timeout = if (isRemote) 8000 else if (isUsb) 1500 else 2200
+                var res = client.pingUrl(candidateUrl, timeout)
+                if (!res.ok && !res.blockedByPc && !res.disconnectedByPc && isRemote) {
                     try {
                         Thread.sleep(1200)
                     } catch (_: InterruptedException) {
                     }
-                    res = client.pingUrl(candidateUrl, 8000)
+                    res = client.pingUrl(candidateUrl, timeout)
                 }
                 if (res.blockedByPc) {
-                    post { showInlineError("This phone is blocked by ${res.host.ifEmpty { "PC" }}.") }
+                    post {
+                        qrHandlingBusy = false
+                        showInlineError("This phone is blocked by ${res.host.ifEmpty { "PC" }}.")
+                    }
                     return@thread
                 }
                 if (!res.ok) continue
+                if (resolved.pcId.isNotBlank() && res.pcId.isNotBlank() && !res.pcId.equals(resolved.pcId, ignoreCase = true)) {
+                    continue
+                }
 
                 val existing = client.findSavedSessionForPc(res.pcId, res.host, candidateUrl)
                 if (existing != null) {
                     post {
+                        qrHandlingBusy = false
                         showInlineError("Already connected to ${existing.host} (${existing.modeLabel}) — tap Open or Disconnect above")
                     }
                     return@thread
                 }
 
                 if (res.pairRequired && !res.authenticated) {
-                    val (pairOk, pairMsg) = client.pair(authCode, candidateUrl)
+                    val (pairOk, pairMsg) = client.pairWithQrSecret(resolved.secret, candidateUrl)
                     if (!pairOk) {
-                        val err = if (pairMsg.contains("Already connected", ignoreCase = true)) {
-                            pairMsg
-                        } else {
-                            "$pairMsg — check the 6-digit Authorization Code"
+                        post {
+                            qrHandlingBusy = false
+                            val err = if (pairMsg.contains("Already connected", ignoreCase = true)) pairMsg
+                            else "$pairMsg. Point camera at the new QR code."
+                            showInlineError(err)
+                            startCameraScanner()
                         }
-                        post { showInlineError(err) }
                         return@thread
                     }
                 }
-                val hostName = res.host.ifEmpty { resolved.host.ifEmpty { "Remote PC" } }
+                val hostName = res.host.ifEmpty { resolved.host.ifEmpty { "PC" } }
                 val pcId = res.pcId.ifEmpty { resolved.pcId }
+                val modeLbl = when {
+                    isUsb -> "USB Cable"
+                    res.mode.contains("USB", ignoreCase = true) -> "USB Tethering"
+                    isRemote -> "Different Wi-Fi"
+                    else -> "Same Wi-Fi"
+                }
+                val fallbacks = candidates.filter { !it.equals(candidateUrl, ignoreCase = true) && !it.startsWith("https://") }
                 client.baseUrl = candidateUrl
-                client.rememberConnectedPc(candidateUrl, hostName, "Different Wi-Fi", pcId)
+                client.rememberConnectedPc(candidateUrl, hostName, modeLbl, pcId, fallbacks)
                 post {
-                    pairCodeInput.setText("")
-                    diffConnCodeInput.setText("")
+                    qrHandlingBusy = false
                     connectStatus.visibility = View.GONE
                     renderConnectedPcs()
                     renderChoiceList()
@@ -741,77 +1037,10 @@ class PcConnectView(
                 }
                 return@thread
             }
-            post { showInlineError(lastErr) }
-        }
-    }
-
-    private fun connectTarget(resolvedUrl: String, code: String, labelName: String, modeLabel: String, expectedPcId: String = "") {
-        val existing = client.findSavedSessionForPc(expectedPcId, labelName, resolvedUrl)
-        if (existing != null) {
-            showInlineError("Already connected to ${existing.host} (${existing.modeLabel}) — tap Open or Disconnect above")
-            return
-        }
-        if (client.isPcBlocked(resolvedUrl, labelName)) {
-            showInlineError("$labelName is blocked. Tap Unblock below to allow it.")
-            return
-        }
-        client.baseUrl = resolvedUrl
-        connectStatus.text = "Connecting to $labelName…"
-        connectStatus.setTextColor(Color.rgb(206, 126, 255))
-        connectStatus.visibility = View.VISIBLE
-
-        thread {
-            val isRemote = resolvedUrl.startsWith("https://")
-            var res = client.pingUrl(resolvedUrl, if (isRemote) 8000 else 2500)
-            if (isRemote && !res.ok && !res.blockedByPc && !res.disconnectedByPc) {
-                try {
-                    Thread.sleep(1500)
-                } catch (_: InterruptedException) {
-                }
-                res = client.pingUrl(resolvedUrl, 8000)
-            }
-            if (res.blockedByPc) {
-                post { showInlineError("This phone is blocked by ${res.host.ifEmpty { labelName }}.") }
-                return@thread
-            }
-            if (!res.ok) {
-                post {
-                    showInlineError("PC app is not running — open AnyVideo PC Bridge on your PC ($labelName)")
-                }
-                return@thread
-            }
-
-            if (res.pairRequired && !res.authenticated) {
-                val (pairOk, pairMsg) = client.pair(code, resolvedUrl)
-                post {
-                    if (pairOk) {
-                        val hostName = res.host.ifEmpty { labelName }
-                        client.rememberConnectedPc(resolvedUrl, hostName, modeLabel, res.pcId.ifEmpty { expectedPcId })
-                        pairCodeInput.setText("")
-                        connectStatus.visibility = View.GONE
-                        renderConnectedPcs()
-                        renderChoiceList()
-                        onConnected(hostName, false)
-                    } else {
-                        val err = if (pairMsg.contains("Already connected", ignoreCase = true)) {
-                            pairMsg
-                        } else {
-                            "$pairMsg — check the 6-digit code"
-                        }
-                        showInlineError(err)
-                    }
-                }
-                return@thread
-            }
-
-            val hostName = res.host.ifEmpty { labelName }
-            client.rememberConnectedPc(resolvedUrl, hostName, modeLabel, res.pcId.ifEmpty { expectedPcId })
             post {
-                pairCodeInput.setText("")
-                connectStatus.visibility = View.GONE
-                renderConnectedPcs()
-                renderChoiceList()
-                onConnected(hostName, false)
+                qrHandlingBusy = false
+                showInlineError(lastErr)
+                startCameraScanner()
             }
         }
     }
@@ -842,9 +1071,9 @@ class PcConnectView(
         setTextColor(Color.WHITE)
     }
 
-    private fun rounded(fill: Int, radiusDp: Int, strokeColor: Int = 0) = GradientDrawable().apply {
-        setColor(fill)
-        cornerRadius = dp(radiusDp).toFloat()
+    private fun rounded(color: Int, radius: Int, strokeColor: Int = 0) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
         if (strokeColor != 0) setStroke(dp(1), strokeColor)
     }
 }

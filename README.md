@@ -27,41 +27,46 @@
 ---
 
 ## Highlights & Architecture
-- **True Black (OLED) & Neon Purple UI + Pitch-Black Splash:** Pure `#000000` AMOLED surfaces across screens, sheets, dialogs, and launch splash, paired with neon purple accents and an in-app **True Black (OLED)** toggle.
+- **True Black (`#000000`) OLED & Neon Purple UI:** Always-on pure `#000000` AMOLED surfaces across screens, sheets, dialogs, and launch splash, paired with neon purple accents, tabular playback timestamps, customizable double-tap seek (`5s`–`60s`), and in-library search.
 - **Hardware Video + Software Audio:** Uses platform hardware `MediaCodec` decoders for HEVC/H.265, H.264, and AV1 (when present), paired with Jellyfin `media3-ffmpeg-decoder` (`1.9.0+1`) for software audio decoding (AC-3, E-AC-3, TrueHD, DTS, DTS-HD, FLAC, Opus, Vorbis, PCM).
-- **Native HDR ↔ SDR Live Switching & Dolby Vision Fallback:**
-  - **HDR mode:** Zero-copy `SurfaceView` with `COLOR_MODE_HDR` passthrough for HDR10 / HLG streams.
-  - **SDR mode:** Single-pass decoder-only restart requesting `COLOR_TRANSFER_SDR_VIDEO` on supported MediaCodec decoders (`COLOR_MODE_DEFAULT`) without tearing down the player or losing buffer.
+- **HDR ↔ SDR Live Switching & Dolby Vision Fallback:**
+  - **HDR mode:** Zero-copy `SurfaceView` with `COLOR_MODE_HDR` passthrough for HDR10 / HLG streams and full BT.2020 + CTA-861.3 SEI metadata.
+  - **SDR mode:** Single-pass decoder-only restart supplying full HDR input color metadata + requesting `COLOR_TRANSFER_SDR_VIDEO` (`COLOR_MODE_DEFAULT`), with an automatic RenderEngine `TextureView` tone-mapping fallback whenever a hardware decoder (`c2.qti.*` / `c2.mtk.*`) outputs un-converted PQ/HLG buffers.
   - **Dolby Vision Profiles 4/7/8 Fallback:** Automatically falls back to the HEVC/HDR10 base layer on devices without a native Dolby Vision decoder.
-- **Gyro Rotation + Home Rotate Button:** Accelerometer/gyro orientation tracking inside the player, plus a manual **Rotate** button on both the home screen and player (never locked in landscape when exiting).
-- **Fast Large-File Seeking (`400 MB` Buffer + `ChunkedHttpDataSource`):** Configures a `400 MB` `DefaultLoadControl` buffer (`30s` back-buffer) plus [`MatroskaSeekFix.kt`](app/src/main/java/com/example/nordplayer/MatroskaSeekFix.kt) (`1 MiB` initial / `16 MiB` USB / `32 MiB` Wi-Fi Range windows + HTTP/1.1 Keep-Alive) for responsive seeking inside 50–90 GB MKV Remuxes.
-- **Zero-URL 2-Code PC File Bridge (`v1.2` — Windows & Linux):**
-  - Modern True Black PySide6 app ([`pc_bridge_app.py`](pc-bridge/pc_bridge_app.py)) with matching AnyVideo app icon in the window, taskbar, and System Tray, plus Start-on-Boot toggle and custom Shared Folders.
-  - **1-PC-1-Connection & Auto-Rotating Codes:** One active session per physical PC at a time; hides already-connected PCs from scan results and automatically rotates both the 6-digit Authorization Code and Different Wi-Fi Connection Code after every pairing.
-  - **Different Wi-Fi 2-Code Remote Tunnel:** Built-in Remote Tunnel generates a short encrypted **Connection Code** (zero URL typing over cellular/remote networks).
-  - **Instant Disconnect & Live Presence:** Disconnecting stops active video/audio playback immediately, and closing the Android app drops the PC session automatically.
+- **Gyro Rotation + Home Rotate Button:** Accelerometer/gyro orientation tracking inside the player, plus a manual **Rotate** button on both the home screen and player (including PC folder browsing).
+- **Fast Large-File Seeking (`400 MB` Buffer + `ChunkedHttpDataSource`):** Configures a `400 MB` `DefaultLoadControl` buffer (`30s` back-buffer) plus [`MatroskaSeekFix.kt`](app/src/main/java/com/example/nordplayer/MatroskaSeekFix.kt) (`1 MiB` initial / `16 MiB` USB / `32 MiB` Wi-Fi Range windows + Keep-Alive + coalesced scrubbing) for responsive seeking inside 50–90 GB MKV Remuxes.
+- **PC File Bridge (`v1.3` — Windows & Linux):**
+  - Modern True Black PySide6 desktop app ([`pc_bridge_app.py`](pc-bridge/pc_bridge_app.py)) with matching AnyVideo app icon, System Tray controls, Start-on-Boot toggle, fast `mtime`/entry-cached folder indexing, and built-in GitHub update check.
+  - **256-Bit Single-Use Secret + QR Pairing (Zero Third-Party Uploads):** Different-Wi-Fi / Remote Tunnel pairing generates a 256-bit random single-use secret embedded in an offline `AV2.` QR code / pasteable pairing token—never published to any online paste service—and rotates automatically after every pairing or shared-folder change.
+  - **Least-Privilege Shared Folders & Per-Request Bearer Auth:** Shares only user media folders (`Videos`, `Movies`, `Music`) by default (`share_all = False`), authenticates API requests with per-session Bearer tokens, and limits 6-digit numeric code pairing strictly to USB, local LAN, or Tailscale.
+  - **1-PC-1-Connection & Instant Disconnect:** One active session per physical PC at a time; disconnecting stops active playback immediately, and closing the Android app drops the PC session automatically.
+- **In-App Update Checker:** Built-in GitHub Releases version check (with optional startup check toggle) in both Android **Options / Settings → Updates** and **PC Bridge → Settings / Tray**.
 
 ---
 
 ## Downloads
-- **Android APK (`v1.2` — Latest):** [`releases/AnyVideo-v1.2.apk`](releases/AnyVideo-v1.2.apk)
+- **Android APK (`v1.2` — Latest Tagged Release):** [`releases/AnyVideo-v1.2.apk`](releases/AnyVideo-v1.2.apk)
 - **Android APK (`v1.1`):** [`releases/AnyVideo-v1.1.apk`](releases/AnyVideo-v1.1.apk)
 - **Android APK (`v1.0` Legacy):** [`releases/AnyVideo-v1.0.apk`](releases/AnyVideo-v1.0.apk)
-- **Windows & Linux PC Bridge (`v1.2`):** Available on the GitHub Releases page (`AnyVideo-PC-Bridge-v1.2-win64.exe`, `AnyVideo-PC-Bridge-v1.2-linux.tar.gz`) or inside [`pc-bridge/`](pc-bridge/).
+- **Windows & Linux PC Bridge:** Available on the GitHub Releases page or inside [`pc-bridge/`](pc-bridge/).
 
 ---
 
 ## Using the PC Bridge (`pc-bridge/`)
-- **Windows:** Download **`AnyVideo-PC-Bridge-v1.2-win64.exe`** from Releases, or copy `pc-bridge/` and run **`Start-PC-Bridge.bat`** (requires Python + `pip install -r pc-bridge/requirements.txt`).
-- **Linux:** Extract `AnyVideo-PC-Bridge-v1.2-linux.tar.gz` and run `./linux/Start-PC-Bridge.sh` after `pip install -r requirements.txt`, or build a portable AppImage on Linux with `./linux/build_appimage.sh`.
-- **Connect from Android:** Open **AnyVideo** → tap the **PC** icon → pick a scanned **USB Cable** / **Same Wi-Fi** PC and enter the 6-digit **Authorization Code** (or enter both the **Connection Code** and 6-digit **Authorization Code** for **Different Wi-Fi**).
+- **Windows:** Download **`AnyVideo-PC-Bridge-v1.2-win64.exe`** (or newer `v1.3` release once published) from Releases, or copy `pc-bridge/` and run **`Start-PC-Bridge.bat`** (requires Python + `pip install -r pc-bridge/requirements.txt`).
+- **Linux:** Extract the Linux release archive and run `./linux/Start-PC-Bridge.sh` after `pip install -r requirements.txt`, or build a portable AppImage on Linux with `./linux/build_appimage.sh`.
+- **Connect from Android:** Open **AnyVideo** → tap the **PC** icon → either pick a scanned **USB Cable** / **Same Wi-Fi** PC and enter the 6-digit code, or tap **Scan QR code on PC** / paste the offline `AV2.` pairing token for **Different Wi-Fi / Remote Tunnel**.
 
 ---
 
 ## Building From Source
 Built with Android Gradle Plugin (`compileSdk 36`, `minSdk 26`, Java 17):
 ```bash
+# Debug APK
 gradle assembleDebug
+
+# Signed Release APK (create git-ignored keystore.properties or set ANYVIDEO_KEYSTORE* env vars)
+gradle assembleRelease
 ```
 
 ## License

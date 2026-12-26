@@ -4,6 +4,8 @@ build/
 app/build/
 .cxx/
 local.properties
+keystore.properties
+github-recovery-codes.txt
 *.apk
 !releases/*.apk
 *.jks

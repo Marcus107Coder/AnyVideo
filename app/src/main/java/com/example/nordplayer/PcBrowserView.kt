@@ -56,7 +56,10 @@ class PcBrowserView(
     private val onBlockPc: (host: String) -> Unit,
     private val onAuthRequired: () -> Unit,
     private val onBrowsingFolder: () -> Unit,
-    private val onClose: () -> Unit
+    private val onClose: () -> Unit,
+    private val onRotate: () -> Unit = {},
+    private val onQueueNext: (PlaylistEntry) -> Unit = {},
+    private val onQueueAdd: (PlaylistEntry) -> Unit = {}
 ) : LinearLayout(context) {
 
     private var rows = listOf<PcRowData>()
@@ -185,6 +188,25 @@ class PcBrowserView(
         )
     }
 
+    private var query = ""
+    private val searchBox = android.widget.EditText(context).apply {
+        hint = "Search this folder"
+        textSize = 14f
+        setSingleLine(true)
+        setTextColor(Color.WHITE)
+        setHintTextColor(0x66FFFFFF)
+        setPadding(dp(14), dp(9), dp(14), dp(9))
+        background = rounded(0x14FFFFFF, 12, 0x33FFFFFF)
+        addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                query = s?.toString()?.trim().orEmpty()
+                if (currentPath != null) lastListing?.let { renderListing(it) }
+            }
+        })
+    }
+
     init {
         orientation = VERTICAL
         setBackgroundColor(if (trueBlack) Color.BLACK else Color.rgb(14, 12, 20))
@@ -200,6 +222,8 @@ class PcBrowserView(
                 addView(status, LayoutParams(-1, -2).apply { topMargin = dp(2) })
             }
             addView(titles, LayoutParams(0, -2, 1f))
+            val rotate = iconBtn(R.drawable.ic_rotate, "Rotate screen") { onRotate() }
+            addView(rotate, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
             addView(uploadBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
             addView(mkdirBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
             addView(refreshBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
@@ -230,6 +254,7 @@ class PcBrowserView(
             addView(blockBtn, LayoutParams(-2, -2))
         }
         addView(connBar, LayoutParams(-1, -2))
+        addView(searchBox, LayoutParams(-1, -2).apply { topMargin = dp(6) })
         addView(list, LayoutParams(-1, 0, 1f).apply { topMargin = dp(6) })
         syncHeaderButtons(resources.displayMetrics.widthPixels)
     }
@@ -451,7 +476,7 @@ class PcBrowserView(
 
     private fun renderListing(listing: PcListing) {
         val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
-        val sorted = sortEntries(listing.entries)
+        val sorted = sortEntries(listing.entries).filter { query.isEmpty() || it.name.contains(query, ignoreCase = true) }
         val playableEntries = sorted.filter { it.isVideo || it.isAudio }
         val queue = playableEntries.map { PlaylistEntry(client.fileStreamUrl(it.path), it.name, it.size) }
         playableQueue = queue
@@ -462,7 +487,7 @@ class PcBrowserView(
                 val sz = Formatter.formatShortFileSize(context, e.size)
                 val tag = when {
                     e.isVideo -> "Video  •  "
-                    e.isAudio -> "Audio  •  "
+                    e.isAudio -> "${MediaExtras.audioCodecLabel(e.name, e.mime)} Audio  •  "
                     else -> ""
                 }
                 "$tag$sz  •  ${df.format(Date(e.mtime))}"
@@ -507,6 +532,10 @@ class PcBrowserView(
                     disconnected = false
                     lastLoadedBaseUrl = client.baseUrl.trimEnd('/')
                     onBrowsingFolder()
+                    if (currentPath != listing.path) {
+                        query = ""
+                        searchBox.setText("")
+                    }
                     currentPath = listing.path
                     parentPath = listing.parent
                     heading.text = listing.path.trimEnd('\\', '/').substringAfterLast('\\')
@@ -552,7 +581,11 @@ class PcBrowserView(
 
     private fun showEntryMenu(entry: PcEntry) {
         val actions = mutableListOf<String>()
-        if (entry.isVideo || entry.isAudio) actions += "Play directly (no copy)"
+        if (entry.isVideo || entry.isAudio) {
+            actions += "Play directly (no copy)"
+            actions += "Play next in queue"
+            actions += "Add to queue"
+        }
         if (!entry.isDir) actions += "Download to phone (Downloads/AnyVideo)"
         actions += "Rename"
         actions += "Delete from PC"
@@ -560,13 +593,16 @@ class PcBrowserView(
         val dlg = AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle(entry.name)
             .setItems(actions.toTypedArray()) { _, idx ->
+                val pe = PlaylistEntry(client.fileStreamUrl(entry.path), entry.name, entry.size)
                 when (actions[idx]) {
                     "Play directly (no copy)" -> {
                         val q = playableQueue
                         val pos = q.indexOfFirst { it.name == entry.name }.coerceAtLeast(0)
-                        val queue = if (q.isNotEmpty()) q else listOf(PlaylistEntry(client.fileStreamUrl(entry.path), entry.name, entry.size))
+                        val queue = if (q.isNotEmpty()) q else listOf(pe)
                         onPlayRemote(queue, pos)
                     }
+                    "Play next in queue" -> onQueueNext(pe)
+                    "Add to queue" -> onQueueAdd(pe)
                     "Download to phone (Downloads/AnyVideo)" -> startDownload(entry)
                     "Rename" -> promptRename(entry)
                     "Delete from PC" -> confirmDelete(entry)
@@ -732,6 +768,33 @@ class PcBrowserView(
             .create()
         dlg.show()
         styleOledDialog(dlg)
+    }
+
+    fun currentFolderSubtitlesFor(videoName: String): List<Pair<String, Uri>> {
+        val entries = lastListing?.entries ?: return emptyList()
+        val stem = videoName.substringBeforeLast('.').lowercase()
+        if (stem.isBlank()) return emptyList()
+        val matches = entries.filter { e ->
+            if (e.isDir || !MediaExtras.isSubtitleFile(e.name)) return@filter false
+            val subStem = e.name.substringBeforeLast('.').lowercase()
+            subStem == stem || subStem.startsWith("$stem.") || subStem.startsWith("${stem}_") || subStem.startsWith("${stem}-")
+        }.sortedBy { if (it.name.substringBeforeLast('.').equals(stem, true)) 0 else 1 }
+        return matches.mapNotNull { e ->
+            val u = runCatching { client.fileStreamUrl(e.path) }.getOrNull() ?: return@mapNotNull null
+            e.name to u
+        }
+    }
+
+    fun currentFolderLrcFor(audioName: String): Uri? {
+        val entries = lastListing?.entries ?: return null
+        val stem = audioName.substringBeforeLast('.').lowercase()
+        if (stem.isBlank()) return null
+        val match = entries.firstOrNull { e ->
+            !e.isDir && e.name.equals("$stem.lrc", ignoreCase = true)
+        } ?: entries.firstOrNull { e ->
+            !e.isDir && e.name.lowercase().endsWith(".lrc") && e.name.lowercase().startsWith("$stem.")
+        } ?: return null
+        return runCatching { client.fileStreamUrl(match.path) }.getOrNull()
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
