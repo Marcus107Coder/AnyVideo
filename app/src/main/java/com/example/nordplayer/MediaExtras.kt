@@ -327,9 +327,30 @@ object MediaExtras {
         val rawText = queryLrcLib(title, artist) ?: return emptyList()
         try {
             cf.writeText(rawText, Charsets.UTF_8)
+            pruneLyricsCache(cf.parentFile)
         } catch (_: Exception) {
         }
         return parseLrc(rawText)
+    }
+
+    private fun pruneLyricsCache(dir: File?) {
+        if (dir == null || !dir.isDirectory) return
+        val maxBytes = 20L * 1024L * 1024L
+        val maxFiles = 500
+        try {
+            val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+            var totalBytes = files.sumOf { it.length() }
+            var remaining = files.size
+            for (f in files) {
+                if (remaining <= maxFiles && totalBytes <= maxBytes) break
+                val len = f.length()
+                if (f.delete()) {
+                    totalBytes -= len
+                    remaining--
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun queryLrcLib(title: String, artist: String): String? {

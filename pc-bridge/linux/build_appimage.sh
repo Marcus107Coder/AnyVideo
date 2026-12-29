@@ -60,7 +60,8 @@ exec "$HERE/usr/bin/anyvideo-pc-bridge" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-OUT_APPIMAGE="$BRIDGE_DIR/AnyVideo-PC-Bridge-v1.2-x86_64.AppImage"
+APP_VER="$(python3 -c "import re, pathlib; s = pathlib.Path('$BRIDGE_DIR/pc_bridge.py').read_text(); m = re.search(r'VERSION\\s*=\\s*\"([^\"]+)\"', s); print(m.group(1) if m else '1.3')")"
+OUT_APPIMAGE="$BRIDGE_DIR/AnyVideo-PC-Bridge-v${APP_VER}-x86_64.AppImage"
 if command -v appimagetool >/dev/null 2>&1; then
   ARCH=x86_64 appimagetool "$APPDIR" "$OUT_APPIMAGE"
   echo "Built: $OUT_APPIMAGE"

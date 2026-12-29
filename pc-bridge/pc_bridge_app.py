@@ -6,7 +6,7 @@ Unified companion app for Windows & Linux:
 - Unified 3-mode Connection Manager: USB, Same Wi-Fi (LAN), Different Wi-Fi (Tunnel / Tailscale)
 - Live Connected Devices list with per-device Disconnect and Block / Unblock controls
 - Persisted Start on System Boot (Windows Task Manager Startup Apps & Linux Autostart)
-- Manual 6-digit Pairing Code display (no clipboard auto-copy, no auto-fill)
+- QR-only 256-bit single-use secret pairing (auto-rotates on pair & refreshes when Remote Tunnel comes online)
 """
 
 from __future__ import annotations
@@ -1044,12 +1044,23 @@ class BridgeWindow(QMainWindow):
             if token != self._qr_token:
                 self._qr_token = token
                 self.qr_label.setPixmap(_qr_pixmap(token))
-            self.qr_status_lbl.setText("Scan this QR code with AnyVideo on your phone")
+            self.qr_label.setVisible(True)
+            with pc_bridge._TUNNEL_LOCK:
+                _t_state = pc_bridge.TUNNEL_STATUS.get("state", "stopped")
+                _t_url = pc_bridge.TUNNEL_STATUS.get("url", "").strip()
+            if _t_state == "running" and _t_url:
+                self.qr_status_lbl.setText("Scan QR — includes USB, Same Wi-Fi & HTTPS Remote Tunnel")
+            elif _t_state in ("starting", "downloading"):
+                self.qr_status_lbl.setText("Remote Tunnel starting… QR will update automatically when ready")
+            elif pc_bridge.tailscale_ips():
+                self.qr_status_lbl.setText("Scan QR — includes USB, Same Wi-Fi & Tailscale")
+            else:
+                self.qr_status_lbl.setText("Scan QR (USB / Same Wi-Fi) — click Start Remote Tunnel below for Different Wi-Fi")
         else:
             self.toggle_qr_btn.setText("Show QR")
             self.act_tray_code.setText("Show QR Code")
+            self.qr_label.setVisible(False)
             self.qr_status_lbl.setText("QR code hidden — click Show QR when ready to pair")
-        self.qr_label.setVisible(self._qr_visible)
 
         devices = pc_bridge.connected_devices_snapshot()
         with pc_bridge.CONFIG.lock:
@@ -1115,11 +1126,26 @@ class BridgeWindow(QMainWindow):
         if self._active_diff_url:
             self.diff_row_badge.setText("Ready")
             self.diff_row_badge.setObjectName("badgeOk")
-            self.diff_row_sub.setText(("Encrypted tunnel online" if online else "Tailscale ready") + " — included in QR code.")
-        else:
-            self.diff_row_badge.setText("Off" if tun_state != "error" else "Error")
+            self.diff_row_sub.setText(("Encrypted HTTPS tunnel online" if online else "Tailscale ready") + f" ({self._active_diff_url}) — embedded in QR code above.")
+        elif tun_state == "downloading":
+            self.diff_row_badge.setText("Downloading")
+            self.diff_row_badge.setObjectName("badgePurple")
+            self.diff_row_sub.setText(tun.get("detail") or "Downloading Cloudflare Quick Tunnel helper…")
+        elif tun_state == "starting":
+            self.diff_row_badge.setText("Starting")
+            self.diff_row_badge.setObjectName("badgePurple")
+            self.diff_row_sub.setText(tun.get("detail") or "Starting Remote Tunnel… QR refreshes automatically when ready.")
+        elif tun_state == "error":
+            self.diff_row_badge.setText("Error")
             self.diff_row_badge.setObjectName("badgeMuted")
-            self.diff_row_sub.setText(tun.get("detail") or "Remote access is off. Start Remote Tunnel to use mobile data.")
+            self.diff_row_sub.setText(tun.get("detail") or "Remote Tunnel failed to start — click Start Remote Tunnel to retry.")
+        else:
+            self.diff_row_badge.setText("Off")
+            self.diff_row_badge.setObjectName("badgeMuted")
+            auto_hint = " (auto-start is OFF in Settings)" if not pc_bridge.CONFIG.auto_tunnel else ""
+            self.diff_row_sub.setText(
+                f"Remote Tunnel is off{auto_hint}. Click Start Remote Tunnel for Different Wi-Fi / Mobile Data — QR updates automatically once Ready."
+            )
         self.diff_row_badge.style().polish(self.diff_row_badge)
 
         self._refresh_device_lists(devices, blocked)

@@ -9,7 +9,7 @@ Features:
   2. Same Wi-Fi (LAN UDP discovery + direct HTTP)
   3. Different Wi-Fi (pure-Python UPnP IGD router port-forwarding + Tailscale/WAN endpoint)
 - Per-device real-time session tracking with Disconnect and persistent Block / Unblock
-- Manual pairing code verification (6 digits, 5-attempt/10-min rate-limit lockout)
+- QR-only 256-bit single-use secret pairing (no clipboard auto-copy, 5-attempt/10-min rate-limit lockout)
 - OS Login Auto-Start registration (Windows HKCU\\Run + Linux XDG autostart)
 """
 
@@ -112,7 +112,6 @@ class BridgeConfig:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.pc_id: str = secrets.token_hex(12)
-        self.pair_code: str = f"{secrets.randbelow(1_000_000):06d}"
         self.pair_required: bool = True
         self.share_all: bool = False
         self.share_mode_explicit: bool = False
@@ -130,9 +129,6 @@ class BridgeConfig:
             if p.is_file():
                 try:
                     data = json.loads(p.read_text(encoding="utf-8"))
-                    code = str(data.get("pair_code", "")).strip()
-                    if len(code) == 6 and code.isdigit():
-                        self.pair_code = code
                     pc_id = str(data.get("pc_id", "")).strip()
                     if pc_id:
                         self.pc_id = pc_id
@@ -180,7 +176,6 @@ class BridgeConfig:
             payload = {
                 "security_version": 2,
                 "pc_id": self.pc_id,
-                "pair_code": self.pair_code,
                 "share_all": self.share_all,
                 "share_mode_explicit": self.share_mode_explicit,
                 "shared_folders": self.shared_folders,
@@ -190,23 +185,15 @@ class BridgeConfig:
                 "auto_update_check": self.auto_update_check,
                 "blocked_devices": self.blocked_devices,
             }
-            config_file().write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            cf = config_file()
+            cf.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.chmod(cf, 0o600)
+                except OSError:
+                    pass
         except OSError:
             pass
-
-    def rotate_code(self) -> str:
-        with self.lock:
-            self.pair_code = f"{secrets.randbelow(1_000_000):06d}"
-            self.save_locked()
-        rotate_pair_secret()
-        _notify_state_change()
-        return self.pair_code
-
-    def set_code(self, code: str) -> None:
-        with self.lock:
-            self.pair_code = code
-            self.save_locked()
-        _notify_state_change()
 
     def set_share_all(self, allow_all: bool, explicit: bool = True) -> None:
         with self.lock:
@@ -528,11 +515,15 @@ def is_audio_file(name: str) -> bool:
     return os.path.splitext(name)[1].lower() in AUDIO_EXTS
 
 
-def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
+def send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict, close: bool = False) -> None:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    handler.close_connection = True
+    req_conn = (handler.headers.get("Connection") or "").lower()
+    keep_alive = (not close) and handler.request_version == "HTTP/1.1" and ("close" not in req_conn)
+    handler.close_connection = not keep_alive
     handler.send_response(status)
-    handler.send_header("Connection", "close")
+    handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+    if keep_alive:
+        handler.send_header("Keep-Alive", "timeout=60, max=200")
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
     handler.send_header("Cache-Control", "no-store")
@@ -967,26 +958,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             host = host[:host.rfind(":")]
         return host in ("127.0.0.1", "localhost", "[::1]")
 
-    def _accepts_code(self) -> bool:
-        """The 6-digit code is only for USB, the local network and Tailscale."""
-        if self._is_usb_local():
-            return True
-        if self._is_loopback_ip():
-            return False  # came through a tunnel or proxy
-        try:
-            ip = ipaddress.ip_address(self._peer_ip().split("%")[0])
-        except ValueError:
+    def _should_keep_alive(self) -> bool:
+        if self.request_version != "HTTP/1.1":
             return False
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        return ip.is_private or ip.is_link_local or (ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"))
+        conn_hdr = (self.headers.get("Connection") or "").lower()
+        return "close" not in conn_hdr
 
     def _provided_token(self, qs: dict[str, str]) -> str:
         hdr = (self.headers.get("X-AnyVideo-Session") or "").strip()
         return hdr if hdr else (qs.get("token") or "").strip()
-
-    def _provided_code(self, qs: dict[str, str]) -> str:
-        hdr = (self.headers.get("X-AnyVideo-Code") or "").strip()
-        return hdr if hdr else (qs.get("code") or "").strip()
 
     def _connection_mode(self) -> str:
         if self._is_usb_local():
@@ -1086,86 +1066,128 @@ class BridgeHandler(BaseHTTPRequestHandler):
         return data
 
     def _send_file(self, path: str, head_only: bool, dev_id: str = "") -> None:
-        if not is_path_allowed(path):
+        if not path or "\x00" in path:
+            send_json(self, 400, {"error": "Invalid file path"})
+            return
+        if path.replace("/", "\\").startswith("\\\\"):
             send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
             return
-        if not os.path.isfile(path):
-            send_json(self, 404, {"error": "File not found"})
-            return
         try:
-            st = os.stat(path)
+            resolved_path = os.path.realpath(os.path.abspath(path))
         except OSError as e:
             send_json(self, 403, {"error": str(e)})
             return
+        if not is_path_allowed(resolved_path):
+            send_json(self, 403, {"error": "Folder is not shared in AnyVideo PC Bridge"})
+            return
 
-        size = st.st_size
-        mime, _ = mimetypes.guess_type(path)
-        if not mime:
-            mime = "application/octet-stream"
-
-        start = 0
-        end = size - 1
-        status = 200
-        range_hdr = self.headers.get("Range")
-        if range_hdr and range_hdr.startswith("bytes="):
-            spec = range_hdr[6:].split(",")[0].strip()
-            parts = spec.split("-", 1)
-            try:
-                if parts[0]:
-                    start = int(parts[0])
-                    end = int(parts[1]) if parts[1] else size - 1
-                else:
-                    suffix = int(parts[1])
-                    start = max(0, size - suffix)
-                    end = size - 1
-            except ValueError:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.end_headers()
+        # Open first and fstat the open fd to close path-swap TOCTOU window
+        fh = None
+        try:
+            fh = open(resolved_path, "rb")
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                fh.close()
+                fh = None
+                send_json(self, 404, {"error": "File not found"})
                 return
-            if start < 0 or start >= size or end < start:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.end_headers()
-                return
-            end = min(end, size - 1)
-            status = 206
-
-        length = max(0, end - start + 1)
-        self.close_connection = True
-        self.send_response(status)
-        self.send_header("Connection", "close")
-        self.send_header("Content-Type", mime)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        raw_name = os.path.basename(path)
-        ascii_name = raw_name.encode("ascii", "replace").decode("ascii").replace('"', "_")
-        utf8_name = quote(raw_name, safe="")
-        self.send_header(
-            "Content-Disposition",
-            f'inline; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
-        )
-        self.end_headers()
-        if head_only or length == 0:
+        except FileNotFoundError:
+            if fh is not None:
+                fh.close()
+            send_json(self, 404, {"error": "File not found"})
+            return
+        except PermissionError as e:
+            if fh is not None:
+                fh.close()
+            send_json(self, 403, {"error": str(e)})
+            return
+        except OSError as e:
+            if fh is not None:
+                fh.close()
+            send_json(self, 403, {"error": str(e)})
             return
 
         try:
-            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
-        except OSError:
-            pass
+            size = st.st_size
+            mime, _ = mimetypes.guess_type(resolved_path)
+            if not mime:
+                mime = "application/octet-stream"
 
-        _register_stream_sock(dev_id, self.connection)
-        try:
-            with open(path, "rb") as f:
-                f.seek(start)
+            start = 0
+            end = size - 1
+            status = 200
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr[6:].split(",")[0].strip()
+                parts = spec.split("-", 1)
+                try:
+                    if parts[0]:
+                        start = int(parts[0])
+                        end = int(parts[1]) if parts[1] else size - 1
+                    else:
+                        suffix = int(parts[1])
+                        start = max(0, size - suffix)
+                        end = size - 1
+                except ValueError:
+                    keep_alive = self._should_keep_alive()
+                    self.close_connection = not keep_alive
+                    self.send_response(416)
+                    self.send_header("Connection", "keep-alive" if keep_alive else "close")
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if start < 0 or start >= size or end < start:
+                    keep_alive = self._should_keep_alive()
+                    self.close_connection = not keep_alive
+                    self.send_response(416)
+                    self.send_header("Connection", "keep-alive" if keep_alive else "close")
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                status = 206
+
+            length = max(0, end - start + 1)
+            keep_alive = self._should_keep_alive()
+            self.close_connection = not keep_alive
+            self.send_response(status)
+            self.send_header("Connection", "keep-alive" if keep_alive else "close")
+            if keep_alive:
+                self.send_header("Keep-Alive", "timeout=60, max=200")
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            raw_name = os.path.basename(resolved_path)
+            ascii_name = raw_name.encode("ascii", "replace").decode("ascii").replace('"', "_")
+            utf8_name = quote(raw_name, safe="")
+            self.send_header(
+                "Content-Disposition",
+                f'inline; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+            )
+            self.end_headers()
+            if head_only or length == 0:
+                return
+
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+            except OSError:
+                pass
+
+            _register_stream_sock(dev_id, self.connection)
+            try:
+                fh.seek(start)
                 remaining = length
                 while remaining > 0:
                     if dev_id and not _is_session_active(dev_id):
+                        self.close_connection = True
                         break
-                    chunk = f.read(min(STREAM_CHUNK, remaining))
+                    chunk = fh.read(min(STREAM_CHUNK, remaining))
                     if not chunk:
+                        self.close_connection = True
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
@@ -1175,10 +1197,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
                             if s:
                                 s["last_seen"] = time.monotonic()
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+            finally:
+                _unregister_stream_sock(dev_id, self.connection)
         finally:
-            _unregister_stream_sock(dev_id, self.connection)
+            try:
+                fh.close()
+            except OSError:
+                pass
 
     def _handle_presence(self, qs: dict[str, str]) -> None:
         if not self._require_auth(qs):
@@ -1235,7 +1262,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 return
             ok, _ = self._is_authorized(qs)
             if not ok:
+                keep_alive = self._should_keep_alive()
+                self.close_connection = not keep_alive
                 self.send_response(401)
+                self.send_header("Connection", "keep-alive" if keep_alive else "close")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             self._send_file(qs.get("path", ""), head_only=True, dev_id=self._device_id(qs))
@@ -1427,12 +1458,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         length_hdr = self.headers.get("Content-Length")
         if length_hdr is None:
-            send_json(self, 411, {"error": "Content-Length required"})
+            send_json(self, 411, {"error": "Content-Length required"}, close=True)
             return
-        remaining = int(length_hdr)
+        try:
+            remaining = int(length_hdr)
+        except ValueError:
+            send_json(self, 400, {"error": "Invalid Content-Length header"}, close=True)
+            return
+        if remaining < 0:
+            send_json(self, 400, {"error": "Content-Length cannot be negative"}, close=True)
+            return
         tmp = dest + f".{secrets.token_hex(4)}.avtmp"
-        if remaining < 0 or not is_path_allowed(dest) or not is_path_allowed(tmp):
-            send_json(self, 403, {"error": "Upload not allowed"})
+        if not is_path_allowed(dest) or not is_path_allowed(tmp):
+            send_json(self, 403, {"error": "Upload not allowed"}, close=True)
             return
         written = 0
         try:
@@ -1491,7 +1529,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if mine:
                     _close_device_sockets(dev_id)
                 _notify_state_change()
-                send_json(self, 200, {"ok": True})
+                send_json(self, 200, {"ok": True}, close=True)
                 return
 
             if route == "/api/pair":
@@ -1885,26 +1923,55 @@ def stop_remote_tunnel() -> None:
     _set_tunnel_status("stopped", "", "")
 
 
-def _download_cloudflared_sync() -> str | None:
+def _download_cloudflared_sync() -> tuple[str | None, str]:
     url = _cloudflared_download_url()
     if not url:
-        return None
+        return None, ""
     bin_dir = config_dir() / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     exe_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
     dest = bin_dir / exe_name
     tmp = bin_dir / (exe_name + ".part")
+    # Best-effort fetch of GitHub Release asset SHA-256 digest when available
+    expected_sha256 = ""
+    try:
+        meta_req = urllib.request.Request(
+            "https://api.github.com/repos/cloudflare/cloudflared/releases/latest",
+            headers={"User-Agent": "AnyVideo-PC-Bridge"},
+        )
+        with urllib.request.urlopen(meta_req, timeout=10) as mr:
+            rel = json.loads(mr.read().decode("utf-8"))
+            target_asset = url.rsplit("/", 1)[-1]
+            for asset in rel.get("assets", []):
+                if asset.get("name") == target_asset:
+                    dig = str(asset.get("digest", "")).strip()
+                    if dig.lower().startswith("sha256:"):
+                        expected_sha256 = dig.split(":", 1)[1].strip().lower()
+                    break
+    except Exception:
+        expected_sha256 = ""
+
+    hasher = hashlib.sha256()
     req = urllib.request.Request(url, headers={"User-Agent": "AnyVideo-PC-Bridge"})
     with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as out:
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
                 break
+            hasher.update(chunk)
             out.write(chunk)
+    actual_sha256 = hasher.hexdigest().lower()
+    if expected_sha256 and not hmac.compare_digest(actual_sha256, expected_sha256):
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise RuntimeError("cloudflared SHA-256 verification failed")
     os.replace(tmp, dest)
     if os.name != "nt":
         os.chmod(dest, 0o755)
-    return str(dest)
+    note = f"verified sha256:{actual_sha256[:12]}" if expected_sha256 else f"sha256:{actual_sha256[:12]} (no upstream digest)"
+    return str(dest), note
 
 
 def start_remote_tunnel(port: int, auto_download: bool = True) -> None:
@@ -1918,18 +1985,20 @@ def start_remote_tunnel(port: int, auto_download: bool = True) -> None:
     def worker() -> None:
         global _TUNNEL_PROC
         bin_path = find_cloudflared()
+        integrity_note = ""
         if not bin_path and auto_download:
             _set_tunnel_status("downloading", "", "Downloading Cloudflare Quick Tunnel helper…")
             try:
-                bin_path = _download_cloudflared_sync()
+                bin_path, integrity_note = _download_cloudflared_sync()
             except Exception as e:
                 _set_tunnel_status("error", "", f"Download failed: {str(e)[:90]}")
                 return
         if not bin_path:
-            _set_tunnel_status("error", "", "Install cloudflared or use Tailscale / UPnP for Different Wi-Fi")
+            _set_tunnel_status("error", "", "Install cloudflared or use Tailscale for Different Wi-Fi")
             return
 
-        _set_tunnel_status("starting", "", "Connecting Remote Tunnel…", bin_path=bin_path)
+        detail_start = f"Connecting Remote Tunnel… ({integrity_note})" if integrity_note else "Connecting Remote Tunnel…"
+        _set_tunnel_status("starting", "", detail_start, bin_path=bin_path)
         kwargs: dict = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
@@ -1967,7 +2036,7 @@ def start_remote_tunnel(port: int, auto_download: bool = True) -> None:
                     pass
                 time.sleep(0.6)
             if _TUNNEL_PROC is target_proc and target_proc.poll() is None:
-                _set_tunnel_status("running", url, "Remote Tunnel active — use Connection Code + Auth Code on phone", bin_path=bin_path)
+                _set_tunnel_status("running", url, "Encrypted tunnel ready — included in QR code", bin_path=bin_path)
 
         found_url = ""
         url_re = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.I)
@@ -2018,14 +2087,15 @@ def check_firewall_rule(port: int = DEFAULT_PORT) -> tuple[bool, str]:
 
 
 def ensure_windows_firewall_rule(port: int = DEFAULT_PORT) -> tuple[bool, str]:
-    """Add inbound TCP & UDP Windows Firewall rules (prompts UAC if needed)."""
+    """Add inbound TCP & UDP Windows Firewall rules scoped to Private/Domain networks (prompts UAC if needed)."""
     if os.name != "nt":
         return False, "Automatic firewall configuration is Windows-only"
     cmds = (
         f'netsh advfirewall firewall delete rule name="{APP_NAME}" >nul 2>&1 & '
-        f'netsh advfirewall firewall add rule name="{APP_NAME}" dir=in action=allow protocol=TCP localport={port} profile=any & '
-        f'netsh advfirewall firewall add rule name="{APP_NAME}" dir=in action=allow protocol=UDP localport={DISCOVERY_PORT} profile=any'
+        f'netsh advfirewall firewall add rule name="{APP_NAME}" dir=in action=allow protocol=TCP localport={port} profile=private,domain & '
+        f'netsh advfirewall firewall add rule name="{APP_NAME}" dir=in action=allow protocol=UDP localport={DISCOVERY_PORT} profile=private,domain'
     )
+    hotspot_note = " (Private/Domain only; if using a Public phone hotspot, mark network Private or start Remote Tunnel)"
     try:
         r = subprocess.run(
             ["cmd", "/c", cmds],
@@ -2035,7 +2105,7 @@ def ensure_windows_firewall_rule(port: int = DEFAULT_PORT) -> tuple[bool, str]:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if r.returncode == 0:
-            return True, f"Allowed TCP {port} & UDP {DISCOVERY_PORT} in Windows Firewall"
+            return True, f"Allowed TCP {port} & UDP {DISCOVERY_PORT} in Windows Firewall{hotspot_note}"
     except Exception:
         pass
     try:
@@ -2043,7 +2113,7 @@ def ensure_windows_firewall_rule(port: int = DEFAULT_PORT) -> tuple[bool, str]:
         if rc > 32:
             time.sleep(1.2)
             ok, msg = check_firewall_rule(port)
-            return ok, (msg if ok else "Requested Firewall permission — check UAC prompt")
+            return ok, ((msg + hotspot_note) if ok else "Requested Firewall permission — check UAC prompt")
         return False, "Administrator approval cancelled"
     except Exception as e:
         return False, str(e)[:80]

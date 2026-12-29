@@ -13,7 +13,6 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -104,7 +103,7 @@ object Updates {
                     dlg.window?.setBackgroundDrawable(rounded(activity, Color.BLACK, 18, 0x44CE7EFF))
                 } else if (!quiet) {
                     val msg = if (latest == null) "Could not check GitHub for updates" else "You have the latest version (v$mine)"
-                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                    OledToast.show(activity, msg, OledToast.LENGTH_SHORT)
                 }
             }
         }

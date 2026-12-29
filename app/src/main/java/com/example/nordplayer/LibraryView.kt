@@ -48,8 +48,6 @@ private enum class LibSortMode(val label: String) {
 
 private enum class MusicSubTab(val label: String) {
     FOLDERS("Folders"),
-    ALL_TRACKS("All Tracks"),
-    HI_RES("FLAC / Opus"),
     QUEUE("Queue")
 }
 
@@ -72,14 +70,16 @@ class LibraryView(
     onBrowse: () -> Unit,
     private val onOpenPc: () -> Unit,
     private val onAllow: () -> Unit,
-    private val onToggleOrientation: () -> Unit = {},
+    private val onOpenVideoSettings: () -> Unit = {},
     private val onInFolder: (Boolean) -> Unit,
     private val onQueueNext: (PlaylistEntry) -> Unit = {},
     private val onQueueAdd: (PlaylistEntry) -> Unit = {},
     private val getQueue: () -> Pair<List<PlaylistEntry>, Int> = { emptyList<PlaylistEntry>() to -1 },
     private val onQueueShuffle: () -> Unit = {},
     private val onQueueRemove: (Int) -> Unit = {},
-    private val onQueueClear: () -> Unit = {}
+    private val onQueueMove: (from: Int, to: Int) -> Unit = { _, _ -> },
+    private val onQueueClear: () -> Unit = {},
+    private val onPlayFromQueue: (queue: List<PlaylistEntry>, index: Int) -> Unit = onPlay
 ) : LinearLayout(context) {
     private var videos = listOf<MediaItem>()
     private var audios = listOf<MediaItem>()
@@ -103,13 +103,13 @@ class LibraryView(
         scaleType = ImageView.ScaleType.FIT_CENTER
         setOnClickListener { showMoreMenu() }
     }
-    private val rotateBtn = ImageButton(context).apply {
-        setImageResource(R.drawable.ic_rotate)
-        contentDescription = "Rotate screen"
+    private val videoSettingsBtn = ImageButton(context).apply {
+        setImageResource(R.drawable.ic_settings_yt)
+        contentDescription = "Video / madVR Settings"
         background = rounded(0x18FFFFFF, 22, 0x22FFFFFF)
         setPadding(dp(7), dp(7), dp(7), dp(7))
         scaleType = ImageView.ScaleType.FIT_CENTER
-        setOnClickListener { onToggleOrientation() }
+        setOnClickListener { onOpenVideoSettings() }
     }
     private val pcButton = ImageButton(context).apply {
         setImageResource(R.drawable.ic_pc_usb)
@@ -146,6 +146,10 @@ class LibraryView(
     private lateinit var musicActionClear: TextView
 
     private var query = ""
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var swipeConsumed = false
+    private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
     private val searchBox = android.widget.EditText(context).apply {
         hint = "Search videos and music by name"
         textSize = 14f
@@ -217,10 +221,13 @@ class LibraryView(
             setColorFilter(Color.rgb(206, 126, 255))
             setPadding(dp(6), dp(6), dp(6), dp(6))
             scaleType = ImageView.ScaleType.FIT_CENTER
+            isFocusable = false
+            isFocusableInTouchMode = false
             visibility = GONE
         }
 
         init {
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, dp(8))
             addView(thumbBox, LayoutParams(dp(116), dp(65)))
@@ -266,14 +273,11 @@ class LibraryView(
             }
             detail.text = item.detail
             if (item.queueIndex >= 0) {
-                actionBtn.setImageResource(R.drawable.ic_close)
-                actionBtn.contentDescription = "Remove from queue"
+                actionBtn.setImageResource(R.drawable.ic_more_vert)
+                actionBtn.contentDescription = "Queue item options"
                 actionBtn.visibility = VISIBLE
-                actionBtn.setOnClickListener {
-                    onQueueRemove(item.queueIndex)
-                    show()
-                }
-            } else if (item.entry != null && media.isAudio) {
+                actionBtn.setOnClickListener { showQueueItemMenu(item.queueIndex, item.title) }
+            } else if (item.entry != null) {
                 actionBtn.setImageResource(R.drawable.ic_more_vert)
                 actionBtn.contentDescription = "Queue options"
                 actionBtn.visibility = VISIBLE
@@ -319,7 +323,7 @@ class LibraryView(
             }
             addView(titles, LayoutParams(0, -2, 1f))
             addView(pcButton, LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(5) })
-            addView(rotateBtn, LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(5) })
+            addView(videoSettingsBtn, LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(5) })
             addView(button("Browse") { onBrowse() }.apply { setPadding(dp(12), dp(7), dp(12), dp(7)) })
             addView(moreBtn, LayoutParams(dp(34), dp(34)).apply { marginStart = dp(5) })
         }
@@ -413,6 +417,46 @@ class LibraryView(
         styleTabs()
     }
 
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                touchDownX = ev.rawX
+                touchDownY = ev.rawY
+                swipeConsumed = false
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (!swipeConsumed && openFolder == null) {
+                    val dx = ev.rawX - touchDownX
+                    val dy = ev.rawY - touchDownY
+                    if (kotlin.math.abs(dx) > touchSlop * 3f && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) {
+                        val target = when {
+                            dx < 0 && tab == 0 -> 1
+                            dx > 0 && tab == 1 -> 0
+                            else -> -1
+                        }
+                        if (target >= 0) {
+                            swipeConsumed = true
+                            val cancel = android.view.MotionEvent.obtain(ev).apply {
+                                action = android.view.MotionEvent.ACTION_CANCEL
+                            }
+                            super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                            selectTab(target)
+                            return true
+                        }
+                    }
+                }
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                if (swipeConsumed) {
+                    swipeConsumed = false
+                    return true
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     private fun selectTab(newTab: Int) {
         if (tab == newTab && openFolder == null) return
         tab = newTab
@@ -502,6 +546,25 @@ class LibraryView(
         list.setSelection(folderScroll)
     }
 
+    private fun showQueueItemMenu(index: Int, title: String) {
+        val qSize = getQueue().first.size
+        val opts = mutableListOf<Pair<String, () -> Unit>>()
+        if (index > 0) opts += "Move up" to { onQueueMove(index, index - 1) }
+        if (index < qSize - 1) opts += "Move down" to { onQueueMove(index, index + 1) }
+        opts += "Remove from queue" to { onQueueRemove(index) }
+        val labels = opts.map { it.first }.toTypedArray()
+        val dlg = AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(title)
+            .setItems(labels) { _, which ->
+                opts[which].second()
+                styleTabs()
+                show()
+            }
+            .create()
+        dlg.show()
+        dlg.window?.setBackgroundDrawable(rounded(if (trueBlack) Color.BLACK else Color.rgb(14, 12, 20), 18, 0x44CE7EFF))
+    }
+
     private fun showTrackQueueMenu(entry: PlaylistEntry) {
         val dlg = AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle(entry.name)
@@ -519,8 +582,6 @@ class LibraryView(
 
     private fun playCurrentMusicList(shuffle: Boolean) {
         val base = when (musicSubTab) {
-            MusicSubTab.HI_RES -> sortMedia(audios.filter { it.codec == "FLAC" || it.codec == "OPUS" })
-            MusicSubTab.ALL_TRACKS -> sortMedia(audios)
             MusicSubTab.FOLDERS -> if (openFolder != null) sortMedia(audios.filter { it.folder == openFolder }) else sortMedia(audios)
             MusicSubTab.QUEUE -> emptyList()
         }
@@ -531,10 +592,8 @@ class LibraryView(
     }
 
     fun refreshQueueUi() {
-        if (tab == 1) {
-            styleTabs()
-            if (musicSubTab == MusicSubTab.QUEUE) show()
-        }
+        styleTabs()
+        if (tab == 1 && musicSubTab == MusicSubTab.QUEUE) show()
     }
 
     private fun show() {
@@ -574,7 +633,7 @@ class LibraryView(
         }
         if (isAudioTab && musicSubTab == MusicSubTab.QUEUE) {
             val (liveQueue, liveIdx) = getQueue()
-            val byUri = audios.associateBy { it.uri }
+            val byUri = (audios + videos).associateBy { it.uri }
             items = liveQueue.mapIndexed { idx, e ->
                 val meta = byUri[e.uri] ?: MediaItem(
                     -idx.toLong() - 10L, e.uri, e.name, e.size, 0L, 0L, "Queue", isAudio = true,
@@ -586,41 +645,13 @@ class LibraryView(
                     e.name,
                     "$prefix$dur",
                     meta,
-                    codecBadge = meta.codec,
+                    codecBadge = if (meta.isAudio) meta.codec else "",
                     active = idx == liveIdx,
                     queueIndex = idx
-                ) { onPlay(liveQueue, idx) }
+                ) { onPlayFromQueue(liveQueue, idx) }
             }
             heading.text = "Play Queue"
-            status.text = if (liveQueue.isEmpty()) "Queue is empty — tap any song or '+' to add" else "${liveQueue.size} queued"
-            back.visibility = GONE
-            adapter.notifyDataSetChanged()
-            return
-        }
-        if (isAudioTab && (musicSubTab == MusicSubTab.ALL_TRACKS || musicSubTab == MusicSubTab.HI_RES)) {
-            val filtered = if (musicSubTab == MusicSubTab.HI_RES) {
-                sortMedia(audios.filter { it.codec == "FLAC" || it.codec == "OPUS" })
-            } else {
-                sortMedia(audios)
-            }
-            val queue = filtered.map { PlaylistEntry(it.uri, it.name, it.bytes) }
-            items = filtered.mapIndexed { idx, v ->
-                val dur = if (v.millis > 0) DateUtils.formatElapsedTime(v.millis / 1000) else null
-                val meta = listOfNotNull(
-                    v.artist.takeIf { it.isNotBlank() },
-                    dur,
-                    size(v.bytes)
-                ).joinToString("  •  ")
-                Item(v.name, meta, v, codecBadge = v.codec, entry = queue[idx]) { onPlay(queue, idx) }
-            }
-            val opusCount = filtered.count { it.codec == "OPUS" }
-            val flacCount = filtered.count { it.codec == "FLAC" }
-            heading.text = if (musicSubTab == MusicSubTab.HI_RES) "FLAC & Opus" else "Music Library"
-            status.text = if (musicSubTab == MusicSubTab.HI_RES) {
-                "${filtered.size} tracks ($flacCount FLAC • $opusCount Opus)"
-            } else {
-                "${filtered.size} tracks"
-            }
+            status.text = if (liveQueue.isEmpty()) "Queue is empty — tap ⋮ on any track to add" else "${liveQueue.size} queued"
             back.visibility = GONE
             adapter.notifyDataSetChanged()
             return

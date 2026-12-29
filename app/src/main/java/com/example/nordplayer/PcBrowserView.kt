@@ -21,7 +21,6 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.atomic.AtomicBoolean
@@ -57,7 +56,6 @@ class PcBrowserView(
     private val onAuthRequired: () -> Unit,
     private val onBrowsingFolder: () -> Unit,
     private val onClose: () -> Unit,
-    private val onRotate: () -> Unit = {},
     private val onQueueNext: (PlaylistEntry) -> Unit = {},
     private val onQueueAdd: (PlaylistEntry) -> Unit = {}
 ) : LinearLayout(context) {
@@ -89,7 +87,7 @@ class PcBrowserView(
     private val uploadBtn = iconBtn(R.drawable.ic_upload, "Upload file from phone to PC") {
         val dir = currentPath
         if (dir == null) {
-            Toast.makeText(context, "Open a PC folder first to upload into it", Toast.LENGTH_SHORT).show()
+            OledToast.show(context, "Open a PC folder first to upload into it", OledToast.LENGTH_SHORT)
         } else {
             onPickUploadFile()
         }
@@ -97,7 +95,7 @@ class PcBrowserView(
     private val mkdirBtn = iconBtn(R.drawable.ic_folder_add, "New folder on PC") {
         val dir = currentPath
         if (dir == null) {
-            Toast.makeText(context, "Open a PC folder first", Toast.LENGTH_SHORT).show()
+            OledToast.show(context, "Open a PC folder first", OledToast.LENGTH_SHORT)
         } else {
             promptNewFolder(dir)
         }
@@ -222,8 +220,6 @@ class PcBrowserView(
                 addView(status, LayoutParams(-1, -2).apply { topMargin = dp(2) })
             }
             addView(titles, LayoutParams(0, -2, 1f))
-            val rotate = iconBtn(R.drawable.ic_rotate, "Rotate screen") { onRotate() }
-            addView(rotate, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
             addView(uploadBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
             addView(mkdirBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
             addView(refreshBtn, LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(6) })
@@ -379,13 +375,13 @@ class PcBrowserView(
 
     fun uploadFileToCurrentFolder(uri: Uri) {
         val dir = currentPath ?: run {
-            Toast.makeText(context, "Open a PC folder first", Toast.LENGTH_SHORT).show()
+            OledToast.show(context, "Open a PC folder first", OledToast.LENGTH_SHORT)
             return
         }
         runTransferDialog("Uploading to PC", "Starting upload…") { cancel, onProgress ->
             val savedName = client.uploadFromPhone(uri, dir, cancel, onProgress)
             post {
-                Toast.makeText(context, "Uploaded: $savedName", Toast.LENGTH_SHORT).show()
+                OledToast.show(context, "Uploaded: $savedName", OledToast.LENGTH_SHORT)
                 reload()
             }
         }
@@ -435,7 +431,7 @@ class PcBrowserView(
                 post {
                     if (navSeq.get() != seq) return@post
                     disconnected = true
-                    Toast.makeText(context, e.message ?: "Blocked by PC", Toast.LENGTH_LONG).show()
+                    OledToast.show(context, e.message ?: "Blocked by PC", OledToast.LENGTH_LONG)
                     onDisconnectPc()
                 }
             } catch (e: PcAuthException) {
@@ -549,7 +545,7 @@ class PcBrowserView(
                 post {
                     if (navSeq.get() != seq) return@post
                     disconnected = true
-                    Toast.makeText(context, e.message ?: "Blocked by PC", Toast.LENGTH_LONG).show()
+                    OledToast.show(context, e.message ?: "Blocked by PC", OledToast.LENGTH_LONG)
                     onDisconnectPc()
                 }
             } catch (e: PcAuthException) {
@@ -568,11 +564,11 @@ class PcBrowserView(
                     }
                     disconnected = true
                     if (exitOnDisconnect) {
-                        Toast.makeText(context, "PC Bridge disconnected", Toast.LENGTH_SHORT).show()
+                        OledToast.show(context, "PC Bridge disconnected", OledToast.LENGTH_SHORT)
                         exitToLibrary()
                     } else {
                         status.text = "Disconnected (tap close or Back): ${e.message}"
-                        Toast.makeText(context, "PC Bridge unreachable: ${e.message}", Toast.LENGTH_SHORT).show()
+                        OledToast.show(context, "PC Bridge unreachable: ${e.message}", OledToast.LENGTH_SHORT)
                     }
                 }
             }
@@ -617,7 +613,7 @@ class PcBrowserView(
         runTransferDialog("Downloading to phone", entry.name) { cancel, onProgress ->
             val dest = client.downloadToPhone(entry, cancel, onProgress)
             post {
-                Toast.makeText(context, "Saved to $dest", Toast.LENGTH_LONG).show()
+                OledToast.show(context, "Saved to $dest", OledToast.LENGTH_LONG)
             }
         }
     }
@@ -677,7 +673,7 @@ class PcBrowserView(
             } catch (_: InterruptedException) {
                 post {
                     dialog.dismiss()
-                    Toast.makeText(context, "Cancelled", Toast.LENGTH_SHORT).show()
+                    OledToast.show(context, "Cancelled", OledToast.LENGTH_SHORT)
                 }
             } catch (e: PcAuthException) {
                 post {
@@ -687,7 +683,7 @@ class PcBrowserView(
             } catch (e: Exception) {
                 post {
                     dialog.dismiss()
-                    Toast.makeText(context, "Transfer failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    OledToast.show(context, "Transfer failed: ${e.message}", OledToast.LENGTH_LONG)
                 }
             }
         }
@@ -710,7 +706,7 @@ class PcBrowserView(
                         client.mkdir(parentDir, name)
                         post { reload() }
                     } catch (e: Exception) {
-                        post { Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show() }
+                        post { OledToast.show(context, "Error: ${e.message}", OledToast.LENGTH_LONG) }
                     }
                 }
             }
@@ -736,7 +732,7 @@ class PcBrowserView(
                         client.rename(entry.path, newName)
                         post { reload() }
                     } catch (e: Exception) {
-                        post { Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show() }
+                        post { OledToast.show(context, "Error: ${e.message}", OledToast.LENGTH_LONG) }
                     }
                 }
             }
@@ -756,11 +752,11 @@ class PcBrowserView(
                     try {
                         client.delete(entry.path)
                         post {
-                            Toast.makeText(context, "Deleted", Toast.LENGTH_SHORT).show()
+                            OledToast.show(context, "Deleted", OledToast.LENGTH_SHORT)
                             reload()
                         }
                     } catch (e: Exception) {
-                        post { Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show() }
+                        post { OledToast.show(context, "Error: ${e.message}", OledToast.LENGTH_LONG) }
                     }
                 }
             }

@@ -15,6 +15,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
 import android.os.Build
@@ -34,7 +35,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -105,6 +105,10 @@ class PcConnectView(
     private var imageReader: ImageReader? = null
     private var previewSize: Size = Size(640, 480)
     private var sensorOrientation = 90
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var displayListenerRegistered = false
+    private val mainHandler = Handler(android.os.Looper.getMainLooper())
+    private var deferredOpenAttempts = 0
     @Volatile private var wantCameraActive = false
     @Volatile private var qrHandlingBusy = false
     @Volatile private var lastDecodeMs = 0L
@@ -222,6 +226,9 @@ class PcConnectView(
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
                     configurePreviewTransform(w, h)
+                    if (wantCameraActive && visibility == View.VISIBLE && cameraDevice == null && isWindowPortrait()) {
+                        openCameraInternal()
+                    }
                 }
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     closeCameraHardwareOnly()
@@ -304,7 +311,58 @@ class PcConnectView(
             addView(content, LayoutParams(-1, -2))
         }
         addView(scrollView, LayoutParams(-1, 0, 1f))
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (visibility == View.VISIBLE && ::cameraTexture.isInitialized && cameraTexture.isAvailable) {
+                configurePreviewTransform(cameraTexture.width, cameraTexture.height)
+                if (wantCameraActive && cameraDevice == null && isWindowPortrait()) {
+                    openCameraInternal()
+                }
+            }
+        }
         renderConnectedPcs()
+    }
+
+    private fun currentDisplayRotation(): Int {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= 30) context.display?.rotation ?: Surface.ROTATION_0
+        else @Suppress("DEPRECATION") wm.defaultDisplay.rotation
+    }
+
+    private fun isWindowPortrait(): Boolean {
+        val rot = currentDisplayRotation()
+        val dm = resources.displayMetrics
+        return (rot == Surface.ROTATION_0 || rot == Surface.ROTATION_180) && dm.heightPixels >= dm.widthPixels
+    }
+
+    private fun registerDisplayListenerIfNeeded() {
+        if (displayListenerRegistered) return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val dl = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (visibility != View.VISIBLE) return
+                post {
+                    if (::cameraTexture.isInitialized && cameraTexture.isAvailable) {
+                        configurePreviewTransform(cameraTexture.width, cameraTexture.height)
+                        if (wantCameraActive && isWindowPortrait() && cameraDevice == null) {
+                            openCameraInternal()
+                        }
+                    }
+                }
+            }
+        }
+        dm.registerDisplayListener(dl, mainHandler)
+        displayListener = dl
+        displayListenerRegistered = true
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        displayListener?.let { dm?.unregisterDisplayListener(it) }
+        displayListener = null
+        displayListenerRegistered = false
     }
 
     override fun onDetachedFromWindow() {
@@ -372,6 +430,8 @@ class PcConnectView(
         }
         cameraPermOverlay.visibility = View.GONE
         wantCameraActive = true
+        deferredOpenAttempts = 0
+        registerDisplayListenerIfNeeded()
         cameraToggleBtn.text = "Pause Camera"
         cameraHintLabel.text = "Align the PC QR code inside the frame"
         if (cameraTexture.isAvailable) {
@@ -381,6 +441,7 @@ class PcConnectView(
 
     fun stopCameraScanner() {
         wantCameraActive = false
+        unregisterDisplayListener()
         if (::cameraToggleBtn.isInitialized) cameraToggleBtn.text = "Resume Camera"
         closeCameraHardwareOnly()
     }
@@ -431,6 +492,16 @@ class PcConnectView(
     @SuppressLint("MissingPermission")
     private fun openCameraInternal() {
         if (!wantCameraActive || !hasCameraPermission() || visibility != View.VISIBLE) return
+        // Wait briefly for window rotation from landscape -> portrait before opening Camera2
+        if (!isWindowPortrait() && deferredOpenAttempts < 8) {
+            deferredOpenAttempts++
+            mainHandler.postDelayed({
+                if (wantCameraActive && visibility == View.VISIBLE && cameraTexture.isAvailable) {
+                    openCameraInternal()
+                }
+            }, 90L)
+            return
+        }
         synchronized(cameraLock) {
             if (cameraDevice != null) return
         }
@@ -553,15 +624,37 @@ class PcConnectView(
         @Suppress("DEPRECATION")
         val rot = if (Build.VERSION.SDK_INT >= 30) context.display?.rotation ?: Surface.ROTATION_0
         else wm.defaultDisplay.rotation
+        val displayDeg = when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
         val m = Matrix()
-        val cx = viewW / 2f
-        val cy = viewH / 2f
-        val bufW = previewSize.height.toFloat()
-        val bufH = previewSize.width.toFloat()
-        val scale = maxOf(viewW / bufW, viewH / bufH)
-        m.setScale(bufW * scale / viewW, bufH * scale / viewH, cx, cy)
+        val viewRect = android.graphics.RectF(0f, 0f, viewW.toFloat(), viewH.toFloat())
+        val bufferRect = android.graphics.RectF(0f, 0f, previewSize.height.toFloat(), previewSize.width.toFloat())
+        val cx = viewRect.centerX()
+        val cy = viewRect.centerY()
         if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
-            m.postRotate(90f * (rot - 2), cx, cy)
+            bufferRect.offset(cx - bufferRect.centerX(), cy - bufferRect.centerY())
+            m.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+            val scale = maxOf(
+                viewH.toFloat() / previewSize.height.toFloat(),
+                viewW.toFloat() / previewSize.width.toFloat()
+            )
+            m.postScale(scale, scale, cx, cy)
+            m.postRotate((90 * (rot - 2)).toFloat(), cx, cy)
+        } else {
+            // Account for sensor orientation vs portrait display rotation cleanly (center-crop)
+            val rel = (sensorOrientation - displayDeg + 360) % 360
+            val swap = rel == 90 || rel == 270
+            val bufW = (if (swap) previewSize.height else previewSize.width).toFloat()
+            val bufH = (if (swap) previewSize.width else previewSize.height).toFloat()
+            val scale = maxOf(viewW / bufW, viewH / bufH)
+            m.setScale(bufW * scale / viewW, bufH * scale / viewH, cx, cy)
+            if (rot == Surface.ROTATION_180) {
+                m.postRotate(180f, cx, cy)
+            }
         }
         cameraTexture.setTransform(m)
     }
@@ -702,7 +795,7 @@ class PcConnectView(
                                 onDisconnectedPc(s.url, "Disconnected from ${s.host}")
                                 renderConnectedPcs()
                                 startScan()
-                                Toast.makeText(context, "Disconnected ${s.host} (${s.modeLabel})", Toast.LENGTH_SHORT).show()
+                                OledToast.show(context, "Disconnected ${s.host} (${s.modeLabel})", OledToast.LENGTH_SHORT)
                             }
                         }
                     }
@@ -903,14 +996,14 @@ class PcConnectView(
         connectStatus.setTextColor(Color.rgb(255, 130, 145))
         connectStatus.text = msg
         connectStatus.visibility = View.VISIBLE
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        OledToast.show(context, msg, OledToast.LENGTH_SHORT)
     }
 
     private fun runSpeedCheck() {
         val target = client.savedConnectedPcs().firstOrNull()?.url
             ?: discovered.firstOrNull()?.url
         if (target != null) client.baseUrl = target
-        Toast.makeText(context, "Measuring speed…", Toast.LENGTH_SHORT).show()
+        OledToast.show(context, "Measuring speed…", OledToast.LENGTH_SHORT)
         thread {
             val msg = try {
                 val mbps = client.measureSpeedMbps(24)
@@ -918,7 +1011,7 @@ class PcConnectView(
             } catch (e: Exception) {
                 "Pair & connect via QR first to test speed (${e.message})"
             }
-            post { Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+            post { OledToast.show(context, msg, OledToast.LENGTH_LONG) }
         }
     }
 
@@ -949,52 +1042,107 @@ class PcConnectView(
                 }
             }
 
-            // Build ordered transport list: prefer USB Cable (127.0.0.1 if pcId matches) -> USB Tethering / LAN -> Different Wi-Fi Tunnel
+            // Build unique candidate URLs sorted by route preference: USB > LAN > Tailscale > Cloudflare HTTPS Tunnel
             val candidates = linkedSetOf<String>()
-            val usbPing = if (!client.isPcBlocked(PcBridgeClient.DEFAULT_URL)) {
-                client.pingUrl(PcBridgeClient.DEFAULT_URL, 900, sendToken = false)
-            } else {
-                PcPing(false)
-            }
-            if (usbPing.ok && (resolved.pcId.isBlank() || usbPing.pcId.equals(resolved.pcId, ignoreCase = true))) {
-                candidates += PcBridgeClient.DEFAULT_URL
-            }
+            candidates += PcBridgeClient.DEFAULT_URL
             discovered.filter { resolved.pcId.isBlank() || it.pcId.equals(resolved.pcId, ignoreCase = true) }
                 .forEach { d ->
                     candidates += d.url
                     candidates.addAll(d.fallbackUrls)
                 }
             candidates.addAll(resolved.urls)
+            val orderedCandidates = candidates
+                .filter { !client.isPcBlocked(it) }
+                .sortedBy { PcBridgeClient.transportPriority(it) }
 
-            var lastErr = "Cannot reach ${resolved.host.ifEmpty { "PC" }}. Ensure PC Bridge is running; for Different Wi-Fi, start Remote Tunnel."
-            for (candidateUrl in candidates) {
-                if (client.isPcBlocked(candidateUrl)) {
-                    lastErr = "This PC is blocked on your phone. Unblock it below."
-                    continue
+            if (orderedCandidates.isEmpty()) {
+                post {
+                    qrHandlingBusy = false
+                    showInlineError("This PC is blocked on your phone. Unblock it below.")
+                    startCameraScanner()
                 }
-                val isUsb = candidateUrl.contains("127.0.0.1")
-                val isRemote = candidateUrl.startsWith("https://") || candidateUrl.startsWith("http://100.")
-                val timeout = if (isRemote) 8000 else if (isUsb) 1500 else 2200
-                var res = client.pingUrl(candidateUrl, timeout)
-                if (!res.ok && !res.blockedByPc && !res.disconnectedByPc && isRemote) {
-                    try {
-                        Thread.sleep(1200)
-                    } catch (_: InterruptedException) {
-                    }
-                    res = client.pingUrl(candidateUrl, timeout)
-                }
-                if (res.blockedByPc) {
-                    post {
-                        qrHandlingBusy = false
-                        showInlineError("This phone is blocked by ${res.host.ifEmpty { "PC" }}.")
-                    }
-                    return@thread
-                }
-                if (!res.ok) continue
-                if (resolved.pcId.isNotBlank() && res.pcId.isNotBlank() && !res.pcId.equals(resolved.pcId, ignoreCase = true)) {
-                    continue
-                }
+                return@thread
+            }
 
+            // Race all candidate URLs in parallel so dead LAN IPs never stall Different-Wi-Fi HTTPS Tunnel pairing!
+            // Prefer fastest direct local route: USB (0) > LAN (1) > Tailscale (2) > HTTPS Tunnel (3).
+            val probeLock = Any()
+            val winners = mutableListOf<Pair<String, PcPing>>()
+            var blockedWinner: PcPing? = null
+            var finishedCount = 0
+            val latch = java.util.concurrent.CountDownLatch(1)
+
+            for (cand in orderedCandidates) {
+                thread(isDaemon = true) {
+                    val prio = PcBridgeClient.transportPriority(cand)
+                    val isRemoteHttps = cand.startsWith("https://", ignoreCase = true)
+                    val timeout = when {
+                        prio == 0 -> 1200
+                        isRemoteHttps -> 5000
+                        else -> 1500
+                    }
+                    var res = client.pingUrl(cand, timeout)
+                    if (!res.ok && !res.blockedByPc && !res.disconnectedByPc && isRemoteHttps) {
+                        // Single retry for fresh Cloudflare Quick Tunnel DNS propagation
+                        try { Thread.sleep(700) } catch (_: InterruptedException) {}
+                        res = client.pingUrl(cand, timeout)
+                    }
+                    val validMatch = res.ok &&
+                        (resolved.pcId.isBlank() || res.pcId.isBlank() || res.pcId.equals(resolved.pcId, ignoreCase = true))
+                    synchronized(probeLock) {
+                        finishedCount++
+                        if (res.blockedByPc) {
+                            blockedWinner = res
+                            latch.countDown()
+                        } else if (validMatch) {
+                            winners += cand to res
+                            // Direct USB wins instantly; otherwise wait briefly so LAN/Tailscale beats Tunnel if both work
+                            if (prio == 0 || finishedCount >= orderedCandidates.size) {
+                                latch.countDown()
+                            }
+                        } else if (finishedCount >= orderedCandidates.size) {
+                            latch.countDown()
+                        }
+                    }
+                }
+            }
+
+            // Wait up to 6.2s total for all probes (handles fresh Cloudflare tunnel + retry), checking early if a winner lands
+            val deadlineMs = SystemClock.elapsedRealtime() + 6500L
+            while (SystemClock.elapsedRealtime() < deadlineMs) {
+                val shouldBreak = synchronized(probeLock) {
+                    if (blockedWinner != null) true
+                    else if (winners.any { PcBridgeClient.transportPriority(it.first) == 0 }) true
+                    else if (finishedCount >= orderedCandidates.size) true
+                    else if (winners.isNotEmpty()) false
+                    else false
+                }
+                if (shouldBreak) break
+                val hasWinner = synchronized(probeLock) { winners.isNotEmpty() }
+                if (hasWinner) {
+                    // Give direct local routes a short 350ms grace window to beat a slower tunnel response
+                    latch.await(350L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    break
+                }
+                latch.await(150L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+
+            val (blockedRes, bestPair) = synchronized(probeLock) {
+                blockedWinner to winners.minByOrNull { PcBridgeClient.transportPriority(it.first) }
+            }
+            if (blockedRes != null) {
+                post {
+                    qrHandlingBusy = false
+                    showInlineError("This phone is blocked by ${blockedRes.host.ifEmpty { "PC" }}.")
+                }
+                return@thread
+            }
+
+            val lastErr = "Cannot reach ${resolved.host.ifEmpty { "PC" }}. Ensure PC Bridge is running; for Different Wi-Fi, start Remote Tunnel."
+            if (bestPair != null) {
+                val (candidateUrl, res) = bestPair
+                val isUsb = candidateUrl.contains("127.0.0.1") || candidateUrl.contains("localhost")
+                val isRemote = candidateUrl.startsWith("https://", ignoreCase = true) || candidateUrl.startsWith("http://100.")
                 val existing = client.findSavedSessionForPc(res.pcId, res.host, candidateUrl)
                 if (existing != null) {
                     post {
@@ -1025,7 +1173,7 @@ class PcConnectView(
                     isRemote -> "Different Wi-Fi"
                     else -> "Same Wi-Fi"
                 }
-                val fallbacks = candidates.filter { !it.equals(candidateUrl, ignoreCase = true) && !it.startsWith("https://") }
+                val fallbacks = orderedCandidates.filter { !it.equals(candidateUrl, ignoreCase = true) && !it.startsWith("https://", ignoreCase = true) }
                 client.baseUrl = candidateUrl
                 client.rememberConnectedPc(candidateUrl, hostName, modeLbl, pcId, fallbacks)
                 post {

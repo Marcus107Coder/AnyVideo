@@ -131,18 +131,15 @@ class PcBridgeClient(private val context: Context) {
         }
 
     /** True for plain-HTTP addresses that stay on this phone, the LAN, USB or Tailscale. */
-fun isPrivateHttp(url: String): Boolean {
-    if (!url.startsWith("http://", ignoreCase = true)) return false
-    val host = try { java.net.URI(url).host?.lowercase() } catch (_: Exception) { null } ?: return false
-    if (host == "localhost" || host.endsWith(".local")) return true
-    val p = host.split('.').map { it.toIntOrNull() ?: -1 }
-    if (p.size != 4 || p.any { it !in 0..255 }) return false
-    return p[0] == 10 || p[0] == 127 ||
-        (p[0] == 172 && p[1] in 16..31) ||
-        (p[0] == 192 && p[1] == 168) ||
-        (p[0] == 169 && p[1] == 254) ||
-        (p[0] == 100 && p[1] in 64..127)
-}
+    fun isPrivateHttp(url: String): Boolean = isPrivateHttpUrl(url)
+
+    fun authHeaders(url: String = baseUrl): Map<String, String> = buildMap {
+        put("X-AnyVideo-Device-Id", deviceId)
+        put("X-AnyVideo-Device-Name", deviceName)
+        val tok = getSessionToken(url)
+        if (tok.isNotEmpty()) put("X-AnyVideo-Session", tok)
+        put("Connection", "keep-alive")
+    }
 
 fun resolveTargetUrl(rawInput: String): String {
         val s = rawInput.trim().trimEnd('/').removePrefix("#")
@@ -629,14 +626,8 @@ fun resolveTargetUrl(rawInput: String): String {
         }
     }
 
-    fun fileStreamUrl(path: String): Uri {
-        val tok = getSessionToken()
-        val extra = buildString {
-            if (tok.isNotEmpty()) append("&token=${enc(tok)}")
-            append("&deviceId=${enc(deviceId)}")
-        }
-        return Uri.parse("$baseUrl/api/file?path=${enc(path)}$extra")
-    }
+    fun fileStreamUrl(path: String): Uri =
+        Uri.parse("$baseUrl/api/file?path=${enc(path)}")
 
     fun ping(timeoutMs: Int = 900): PcPing = pingUrl(baseUrl, timeoutMs)
 
@@ -1020,6 +1011,31 @@ fun resolveTargetUrl(rawInput: String): String {
         private val activeSessions = Collections.synchronizedList(mutableListOf<ConnectedPcSession>())
         private val sessionTokens = ConcurrentHashMap<String, String>()
         private val presenceConns = ConcurrentHashMap<String, HttpURLConnection>()
+
+        /** True for plain-HTTP addresses that stay on this phone, the LAN, USB, or Tailscale. */
+        fun isPrivateHttpUrl(url: String): Boolean {
+            if (!url.startsWith("http://", ignoreCase = true)) return false
+            val host = try { java.net.URI(url).host?.lowercase() } catch (_: Exception) { null } ?: return false
+            if (host == "localhost" || host.endsWith(".local")) return true
+            val p = host.split('.').map { it.toIntOrNull() ?: -1 }
+            if (p.size != 4 || p.any { it !in 0..255 }) return false
+            return p[0] == 10 || p[0] == 127 ||
+                (p[0] == 172 && p[1] in 16..31) ||
+                (p[0] == 192 && p[1] == 168) ||
+                (p[0] == 169 && p[1] == 254) ||
+                (p[0] == 100 && p[1] in 64..127)
+        }
+
+        /** Transport priority: USB (0) > LAN (1) > Tailscale (2) > HTTPS Tunnel (3). */
+        fun transportPriority(url: String): Int {
+            val clean = url.trim().lowercase()
+            return when {
+                clean.startsWith("http://127.0.0.1") || clean.startsWith("http://localhost") -> 0
+                clean.startsWith("http://100.") -> 2
+                clean.startsWith("https://") -> 3
+                else -> 1
+            }
+        }
 
         /**
          * Merges duplicate discovered entries pointing to the same PC instance.

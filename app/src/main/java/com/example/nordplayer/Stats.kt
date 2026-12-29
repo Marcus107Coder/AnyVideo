@@ -47,6 +47,13 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
     var sourceLabel = "Local file"
     var bitstreamHdr: String? = null
     var windowHdrMode = false
+    var renderModeLabel = "Mode A (Direct SDR)"
+    var shaderPathLabel = "None"
+    var shaderPresetLabel = "Medium"
+    var shaderLookLabel = "Balanced"
+    var shaderBitDepthLabel = "Auto"
+    var shaderTargetNits = 200
+    var shaderLivePeakNits = 0f
     var fileSize = 0L
         private set
     var displayWidth = 0
@@ -180,7 +187,16 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
         }
 
         // Renderer + madVR block
-        kv("Renderer", "SurfaceView (${if (videoActive) "ACTIVE" else "DISABLED"})", red)
+        kv("Renderer", "$renderModeLabel (${if (videoActive) "ACTIVE" else "DISABLED"})", red)
+        out.append('\n')
+        val peakText = when {
+            bitstreamHdr == null && !windowHdrMode -> "SDR bypass"
+            shaderLivePeakNits > 0f -> String.format(Locale.US, "%.0f nits (live)", shaderLivePeakNits)
+            else -> "static/auto"
+        }
+        kv("- Shader Path", "$shaderPathLabel  •  $shaderPresetLabel / $shaderLookLabel / $shaderBitDepthLabel", cyan)
+        out.append('\n')
+        kv("- Tone Map", "Target ${shaderTargetNits} nits  •  Peak: $peakText", cyan)
         out.append('\n')
         kv("- Render Device", glInfo.renderer, pink)
         out.append('\n')

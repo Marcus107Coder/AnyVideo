@@ -148,12 +148,24 @@ fun analyzeMkvSeek(context: Context, uri: Uri): SeekAnalysis {
     }
 }
 
+private val remoteSeekCache = object : LinkedHashMap<String, SeekAnalysis>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SeekAnalysis>?): Boolean = size > 64
+}
+
 /**
  * Inspects remote HTTP MKVs via small Range requests (~4 KiB windows) so files whose Cues live
  * behind a secondary SeekHead can still seek immediately without scanning clusters over USB/Wi-Fi.
+ * Enforces private-HTTP-only for cleartext URLs and caches results per URL across seeks.
  */
-fun analyzeRemoteMkvSeek(url: String): SeekAnalysis {
-    return try {
+fun analyzeRemoteMkvSeek(url: String, headers: Map<String, String> = emptyMap()): SeekAnalysis {
+    val cacheKey = url.substringBefore('#')
+    synchronized(remoteSeekCache) {
+        remoteSeekCache[cacheKey]?.let { return it }
+    }
+    if (url.startsWith("http://", ignoreCase = true) && !PcBridgeClient.isPrivateHttpUrl(url)) {
+        return SeekAnalysis(emptyList(), hasCues = true, directFile = null)
+    }
+    val result = try {
         var cachedStart = -1L
         var cachedBuf = ByteArray(0)
         val readRange: (Long, Int) -> ByteArray = { at, n ->
@@ -165,6 +177,7 @@ fun analyzeRemoteMkvSeek(url: String): SeekAnalysis {
                 val conn = URL(url).openConnection() as HttpURLConnection
                 conn.connectTimeout = 2500
                 conn.readTimeout = 2500
+                headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
                 conn.setRequestProperty("Range", "bytes=$at-${at + winLen - 1}")
                 val data = try {
                     if (conn.responseCode !in 200..299) error("http ${conn.responseCode}")
@@ -182,6 +195,10 @@ fun analyzeRemoteMkvSeek(url: String): SeekAnalysis {
     } catch (_: Exception) {
         SeekAnalysis(emptyList(), hasCues = true, directFile = null)
     }
+    synchronized(remoteSeekCache) {
+        remoteSeekCache[cacheKey] = result
+    }
+    return result
 }
 
 private fun analyzeMkvBytes(direct: File?, readBytes: (Long, Int) -> ByteArray): SeekAnalysis {
@@ -681,34 +698,41 @@ class PatchedDataSource(private val up: DataSource, private val patches: List<Pa
 }
 
 /**
- * Splits unbounded HTTP reads into bounded Range chunks (256 KiB initial header probe, 2 MiB
- * streaming windows) so closing/seeking in 50–100 GB MKVs never floods ADB USB buffers with
- * dozens of megabytes of stale in-flight data.
+ * Splits unbounded HTTP reads into bounded adaptive Range chunks: starts with a fast
+ * 512 KiB – 1 MiB seek window and ramps smoothly up to maxStreamChunkBytes (4 – 8 MiB)
+ * during sequential playback for snappy seeking and high 4K Remux throughput.
+ * Enforces private-HTTP-only for cleartext URLs and hints HTTP/1.1 persistent keep-alive.
  */
 @OptIn(UnstableApi::class)
 class ChunkedHttpDataSource(
     private val up: DataSource,
-    private val initialChunkBytes: Long = 256L * 1024L,
-    private val streamChunkBytes: Long = 2L * 1024L * 1024L
+    private val initialChunkBytes: Long = 512L * 1024L,
+    private val streamChunkBytes: Long = 1L * 1024L * 1024L,
+    private val maxStreamChunkBytes: Long = 8L * 1024L * 1024L
 ) : DataSource {
     private var openedSpec: DataSpec? = null
     private var cursor = 0L
     private var endPosition = -1L
     private var totalFileSize = -1L
     private var chunkRemaining = 0L
+    private var currentWindowBytes = initialChunkBytes
     private var upOpen = false
 
     override fun addTransferListener(listener: TransferListener) = up.addTransferListener(listener)
 
     override fun open(dataSpec: DataSpec): Long {
         close()
+        val uriStr = dataSpec.uri.toString()
+        if (uriStr.startsWith("http://", ignoreCase = true) && !PcBridgeClient.isPrivateHttpUrl(uriStr)) {
+            throw java.io.IOException("Unencrypted HTTP is only allowed on local/private networks")
+        }
         openedSpec = dataSpec
         cursor = dataSpec.position
         totalFileSize = -1L
+        currentWindowBytes = initialChunkBytes.coerceAtLeast(256L * 1024L)
         val firstWin = when {
-            dataSpec.length != C.LENGTH_UNSET.toLong() -> minOf(dataSpec.length, streamChunkBytes)
-            cursor == 0L -> initialChunkBytes
-            else -> streamChunkBytes
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> minOf(dataSpec.length, currentWindowBytes)
+            else -> currentWindowBytes
         }
         val got = openWindow(dataSpec, cursor, firstWin)
         endPosition = when {
@@ -731,7 +755,13 @@ class ChunkedHttpDataSource(
     }
 
     private fun openWindow(baseSpec: DataSpec, at: Long, win: Long): Long {
-        val sub = baseSpec.buildUpon().setPosition(at).setLength(win).build()
+        val hdrs = HashMap<String, String>(baseSpec.httpRequestHeaders)
+        hdrs["Connection"] = "keep-alive"
+        val sub = baseSpec.buildUpon()
+            .setPosition(at)
+            .setLength(win)
+            .setHttpRequestHeaders(hdrs)
+            .build()
         val len = up.open(sub)
         upOpen = true
         if (totalFileSize <= 0L) {
@@ -766,10 +796,13 @@ class ChunkedHttpDataSource(
             if (chunkRemaining == 0L) {
                 closeUnderlying()
                 val spec = openedSpec ?: return C.RESULT_END_OF_INPUT
+                // Ramp sequentially: 512 KiB -> 1 MiB -> 2 MiB -> 4 MiB -> 8 MiB
+                val maxWin = maxOf(streamChunkBytes, maxStreamChunkBytes)
+                currentWindowBytes = minOf(maxWin, maxOf(streamChunkBytes, currentWindowBytes * 2L))
                 val nextWin = if (endPosition >= 0L) {
-                    minOf(streamChunkBytes, endPosition - cursor)
+                    minOf(currentWindowBytes, endPosition - cursor)
                 } else {
-                    streamChunkBytes
+                    currentWindowBytes
                 }
                 if (nextWin <= 0L) return C.RESULT_END_OF_INPUT
                 val got = openWindow(spec, cursor, nextWin)

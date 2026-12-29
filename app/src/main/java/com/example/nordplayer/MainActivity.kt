@@ -62,7 +62,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -87,6 +86,7 @@ import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -112,6 +112,12 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import com.example.nordplayer.render.ActiveRenderMode
+import com.example.nordplayer.render.MadvrSettings
+import com.example.nordplayer.render.OutputMode
+import com.example.nordplayer.render.ShaderPath
+import com.example.nordplayer.render.VideoSettingsSheet
+import com.example.nordplayer.render.VideoSurfaceController
 import java.nio.ByteBuffer
 import java.util.ArrayList
 import java.util.Locale
@@ -121,7 +127,6 @@ import kotlin.math.roundToInt
 
 private const val TAG = "AnyVideo"
 private const val PIP_ACTION = "com.example.nordplayer.PIP"
-private const val MSG_RELEASE_VIDEO_CODEC = 10001
 private val ACCENT = Color.rgb(206, 126, 255)
 private val PILL_BG = 0xAA000000.toInt()
 private val PILL_RIM = 0x28FFFFFF
@@ -144,6 +149,8 @@ class MainActivity : ComponentActivity() {
     private var pcHostName = ""
     private var pcPollRunning = false
     private var pcPollConsecutiveFailures = 0
+    @Volatile private var playRequestGen = 0L
+    private lateinit var braveRotate: BraveRotateButton
     private var orientationListener: OrientationEventListener? = null
     private var lastSensorZone = 0
     private var pendingSensorZone = 0
@@ -260,6 +267,7 @@ class MainActivity : ComponentActivity() {
             if (pcConnect.visibility == View.VISIBLE) {
                 pcConnect.stopCameraScanner()
                 pcConnect.visibility = View.GONE
+                requestedOrientation = defaultUiOrientation()
                 syncBackCallbacks()
                 library.refresh(hasVideoAccess(), hasAudioAccess())
             } else {
@@ -280,23 +288,31 @@ class MainActivity : ComponentActivity() {
     private fun isSystemAutoRotateOn(): Boolean =
         Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
 
-    private fun defaultUiOrientation(): Int = uiManualOrientation ?: if (isSystemAutoRotateOn() && lastSensorZone == 2) {
+    private fun defaultUiOrientation(): Int = uiManualOrientation ?: if (isSystemAutoRotateOn()) {
         ActivityInfo.SCREEN_ORIENTATION_FULL_USER
     } else {
         ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     }
 
-    private fun toggleHomeOrientation() {
-        val currentlyLandscape =
-            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val next = if (currentlyLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+    private fun showGlobalVideoSettingsDialog() {
+        VideoSettingsSheet.show(this) { updated ->
+            madvrSettings = updated
+            if (::videoController.isInitialized) {
+                videoController.updateSettings(updated)
+            }
+            if (::stats.isInitialized) {
+                stats.shaderPresetLabel = updated.qualityPreset.label
+                stats.shaderLookLabel = updated.toneMapLook.label
+                stats.shaderBitDepthLabel = updated.bitDepthMode.label
+                stats.shaderTargetNits = updated.targetPeakNits
+            }
+            when (updated.outputMode) {
+                OutputMode.NATIVE_HDR -> hdrModeEnabled = true
+                OutputMode.CUSTOM_SDR -> hdrModeEnabled = false
+                OutputMode.AUTO -> hdrModeEnabled = true
+            }
+            syncHdrDisplayState()
         }
-        uiManualOrientation = next
-        requestedOrientation = next
-        Toast.makeText(this, if (currentlyLandscape) "Portrait" else "Landscape", Toast.LENGTH_SHORT).show()
     }
 
     private fun sheetBgColor(): Int = if (trueBlackOled) Color.BLACK else 0xF514121C.toInt()
@@ -317,10 +333,14 @@ class MainActivity : ComponentActivity() {
             when (key) {
                 Settings.System.ACCELEROMETER_ROTATION -> {
                     manualOrientation = null
-                    requestedOrientation = if (current == null || mini || isAudioOnlyItem) {
-                        defaultUiOrientation()
+                    uiManualOrientation = null
+                    if (::braveRotate.isInitialized) braveRotate.hide()
+                    requestedOrientation = if (::pcConnect.isInitialized && pcConnect.visibility == View.VISIBLE) {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     } else if (isSystemAutoRotateOn()) {
                         ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    } else if (current == null || mini || isAudioOnlyItem) {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     } else {
                         autoOrientationForCurrentMedia()
                     }
@@ -356,6 +376,14 @@ class MainActivity : ComponentActivity() {
     private var videoIsPortrait = false
     private var currentPlaylist: List<PlaylistEntry> = emptyList()
     private var currentPlaylistIndex = -1
+    private var userQueue: MutableList<PlaylistEntry> = mutableListOf()
+    private var userQueueIndex = -1
+    private lateinit var videoContainer: FrameLayout
+    private lateinit var videoController: VideoSurfaceController
+    private var madvrSettings: MadvrSettings = MadvrSettings()
+    private var audioRampAnimator: ValueAnimator? = null
+    private var lastSeekTargetMs: Long = -1L
+    private var shouldRampOnFirstFrame = false
     private lateinit var centerPrevBtn: ImageButton
     private lateinit var centerPlayBtn: ImageButton
     private lateinit var centerNextBtn: ImageButton
@@ -456,8 +484,6 @@ class MainActivity : ComponentActivity() {
     private var configuredCodecHdr: Boolean? = null
     @Volatile private var hdrMediaGen = 0L
     @Volatile private var decoderOutputStillHdr = false
-    private var sdrFallbackTextureView: android.view.TextureView? = null
-    private var activeVideoOutputIsTexture = false
     private var lastAppliedWindowHdr: Boolean? = null
     private val displaySupportsHdr: Boolean by lazy { checkDisplaySupportsHdr() }
     private var streamDetectedHdr: String? = null
@@ -493,19 +519,6 @@ class MainActivity : ComponentActivity() {
         50
     ) {
         @Volatile private var awaitingFirstSwitchFrame = false
-
-        override fun handleMessage(messageType: Int, message: Any?) {
-            if (messageType == MSG_RELEASE_VIDEO_CODEC) {
-                releaseCodec()
-                awaitingFirstSwitchFrame = true
-                if (hdrTimingPending) {
-                    hdrStageReleaseMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
-                    Log.i(TAG, "hdr stage releaseCodec=${hdrStageReleaseMs}ms")
-                }
-                return
-            }
-            super.handleMessage(messageType, message)
-        }
 
         override fun onOutputFormatChanged(
             format: androidx.media3.common.Format,
@@ -570,6 +583,14 @@ class MainActivity : ComponentActivity() {
     private val updateStats = object : Runnable {
         override fun run() {
             if (statsPanel.visibility != View.VISIBLE) return
+            // Read back the tiny 16-byte SSBO ONLY once per second AND ONLY while Stats OSD is open
+            if (::videoController.isInitialized && videoController.activeMode == ActiveRenderMode.MODE_B_CUSTOM_SHADER) {
+                videoController.pollStatsPeakNitsAsync { nits ->
+                    stats.shaderLivePeakNits = nits
+                }
+            } else {
+                stats.shaderLivePeakNits = 0f
+            }
             statsText.text = stats.text(titleText.text, statsTab)
             statsPanel.postDelayed(this, 1000)
         }
@@ -587,6 +608,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        madvrSettings = MadvrSettings.load(this)
+        hdrModeEnabled = madvrSettings.outputMode != OutputMode.CUSTOM_SDR
         seekStepSec = uiPrefs.getInt("seek_step_sec", 10).let { if (it in 5..60 && it % 5 == 0) it else 10 }
         subScale = uiPrefs.getFloat("sub_scale", 1.0f).coerceIn(0.75f, 1.6f)
         subStyleIdx = uiPrefs.getInt("sub_style", 0).coerceIn(0, 2)
@@ -702,14 +725,8 @@ class MainActivity : ComponentActivity() {
                     decoderOutputStillHdr = false
                 }
                 if (Build.VERSION.SDK_INT >= 31 && streamIsHdr) {
-                    mf.setInteger(
-                        MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
-                        if (wantHdr) 0 else MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                    )
-                }
-                if (hdrTimingPending) {
-                    hdrStageConfigMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
-                    Log.i(TAG, "hdr stage codecConfigure=${hdrStageConfigMs}ms")
+                    // ALWAYS keep KEY_COLOR_TRANSFER_REQUEST = 0 so vendor MediaCodec never applies broken SDR tone-mapping
+                    mf.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, 0)
                 }
                 val req = if (Build.VERSION.SDK_INT >= 31 &&
                     mf.containsKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)
@@ -717,7 +734,7 @@ class MainActivity : ComponentActivity() {
                 Log.i(
                     TAG,
                     "codec configure ${config.codecInfo.name} mime=${config.format.sampleMimeType} " +
-                        "streamHdr=$streamIsHdr wantHdr=$wantHdr transferReq=$req colorInfo=${config.format.colorInfo} " +
+                        "streamHdr=$streamIsHdr req=$req colorInfo=${config.format.colorInfo} " +
                         "staticSei=${hdrInfo?.summary ?: "none"}"
                 )
             }
@@ -785,10 +802,46 @@ class MainActivity : ComponentActivity() {
         player.setHandleAudioBecomingNoisy(true)
         watchPlayer()
 
-        view = PlayerView(this)
-        view.setBackgroundColor(Color.BLACK)
+        view = layoutInflater.inflate(R.layout.player_view_none, null) as PlayerView
+        view.setBackgroundColor(Color.TRANSPARENT)
         view.player = player
         view.visibility = View.GONE
+        // Explicitly hide exo_shutter so PlayerView never flashes a black rectangle over fresh SurfaceView
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_shutter)?.apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            visibility = View.GONE
+        }
+        // Dedicated video surface container inside exo_content_frame (PlayerView has surface_type="none")
+        videoContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        view.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame)?.addView(
+            videoContainer,
+            0,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        videoController = VideoSurfaceController(this, videoContainer, player) { mode, path, computeOk ->
+            runOnUiThread {
+                if (isDestroyed || !::stats.isInitialized) return@runOnUiThread
+                stats.renderModeLabel = mode.label
+                stats.shaderPathLabel = if (mode == ActiveRenderMode.MODE_B_CUSTOM_SHADER) {
+                    "${path.label}${if (computeOk) " + 64-bin" else " (static)"}"
+                } else {
+                    path.label
+                }
+                stats.shaderPresetLabel = madvrSettings.qualityPreset.label
+                stats.shaderLookLabel = madvrSettings.toneMapLook.label
+                stats.shaderBitDepthLabel = madvrSettings.bitDepthMode.label
+                stats.shaderTargetNits = madvrSettings.targetPeakNits
+            }
+        }
+        player.setVideoFrameMetadataListener { _, releaseTimeNs, _, _ ->
+            videoController.updateFrameTimestamp(releaseTimeNs)
+        }
+        stats.shaderPresetLabel = madvrSettings.qualityPreset.label
+        stats.shaderLookLabel = madvrSettings.toneMapLook.label
+        stats.shaderBitDepthLabel = madvrSettings.bitDepthMode.label
+        stats.shaderTargetNits = madvrSettings.targetPeakNits
         view.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
                 outline.setRoundRect(0, 0, v.width, v.height, miniCornerRadius)
@@ -797,9 +850,15 @@ class MainActivity : ComponentActivity() {
         view.clipToOutline = true
         view.setControllerAnimationEnabled(true)
         view.setControllerShowTimeoutMs(3000)
-        view.setShowSubtitleButton(true)
+        view.setShowSubtitleButton(false)
         view.setShowNextButton(false)
         view.setShowPreviousButton(false)
+        // Explicitly keep Media3's default timestamps & caption button hidden to prevent duplicates
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_position)?.visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_duration)?.visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle)?.visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_extra_controls)?.visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_extra_controls_scroll_view)?.visibility = View.GONE
         // Reparent exo_subtitles out of exo_content_frame into exo_overlay so crop/zoom never clips subtitles
         view.subtitleView?.let { sub ->
             val overlay = view.overlayFrameLayout
@@ -849,6 +908,7 @@ class MainActivity : ComponentActivity() {
             addListener(object : androidx.media3.ui.TimeBar.OnScrubListener {
                 override fun onScrubStart(timeBar: androidx.media3.ui.TimeBar, position: Long) {
                     player.isScrubbingModeEnabled = true
+                    player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                     scrubbingPosMs = position
                     refreshTimestamps()
                 }
@@ -859,6 +919,13 @@ class MainActivity : ComponentActivity() {
                 override fun onScrubStop(timeBar: androidx.media3.ui.TimeBar, position: Long, canceled: Boolean) {
                     player.isScrubbingModeEnabled = false
                     scrubbingPosMs = null
+                    if (!canceled && kotlin.math.abs(player.currentPosition - position) > 1500L) {
+                        player.setSeekParameters(SeekParameters.DEFAULT)
+                        player.seekTo(position)
+                        rampAudioVolumeIn()
+                    } else {
+                        player.setSeekParameters(SeekParameters.DEFAULT)
+                    }
                     refreshTimestamps()
                 }
             })
@@ -891,6 +958,10 @@ class MainActivity : ComponentActivity() {
         }
         hdrBtn = pill("SDR") { toggleHdrMode() }.apply {
             alpha = 0.45f
+            setOnLongClickListener {
+                showGlobalVideoSettingsDialog()
+                true
+            }
         }
         lyricsBtn = pill("Lyrics") { showLyricsDialog() }.apply {
             visibility = View.GONE
@@ -898,14 +969,6 @@ class MainActivity : ComponentActivity() {
         speedBtn = pill("1×") { cycleSpeed() }.apply {
             setOnLongClickListener {
                 setSpeed(1f, showNotice = true)
-                true
-            }
-        }
-        val rotateBtn = circleIcon(R.drawable.ic_rotate, "Rotate screen (long press for auto)") { togglePlayerRotation() }.apply {
-            setOnLongClickListener {
-                manualOrientation = null
-                requestedOrientation = autoOrientationForCurrentMedia()
-                showHud("Auto-rotate (synced)")
                 true
             }
         }
@@ -929,7 +992,6 @@ class MainActivity : ComponentActivity() {
             addView(titleStack, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
             addView(topPillsRow)
             addView(topMoreBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(4) })
-            addView(rotateBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(6) })
         }
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1045,14 +1107,16 @@ class MainActivity : ComponentActivity() {
             ::openPicker,
             ::openPcBrowser,
             { askAccess.launch(missingMediaPermissions().ifEmpty { mediaPermissionsAll() }) },
-            ::toggleHomeOrientation,
+            ::showGlobalVideoSettingsDialog,
             onInFolder = { inFolder -> folderBack.isEnabled = inFolder },
             onQueueNext = { entry -> enqueueEntry(entry, next = true) },
             onQueueAdd = { entry -> enqueueEntry(entry, next = false) },
-            getQueue = { currentPlaylist to currentPlaylistIndex },
+            getQueue = { userQueue.toList() to userQueueIndex },
             onQueueShuffle = { shuffleCurrentQueue() },
             onQueueRemove = { idx -> removeQueueIndex(idx) },
-            onQueueClear = { clearQueueKeepCurrent() }
+            onQueueMove = { from, to -> moveQueueItem(from, to) },
+            onQueueClear = { clearQueueKeepCurrent() },
+            onPlayFromQueue = { queue, idx -> playFromUserQueue(queue, idx) }
         )
         ViewCompat.setOnApplyWindowInsetsListener(library) { v, insets ->
             val bars = insets.getInsetsIgnoringVisibility(
@@ -1090,7 +1154,6 @@ class MainActivity : ComponentActivity() {
             onBrowsingFolder = {
                 lastBrowserWasPc = true
             },
-            onRotate = { toggleUiRotation() },
             onClose = {
                 lastBrowserWasPc = false
                 pcBrowser.visibility = View.GONE
@@ -1123,6 +1186,7 @@ class MainActivity : ComponentActivity() {
             onClose = {
                 pcConnect.stopCameraScanner()
                 pcConnect.visibility = View.GONE
+                requestedOrientation = defaultUiOrientation()
                 syncBackCallbacks()
                 library.refresh(hasVideoAccess(), hasAudioAccess())
             },
@@ -1227,19 +1291,62 @@ class MainActivity : ComponentActivity() {
         })
         root.addView(statsPanel, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
             leftMargin = dp(12)
-            topMargin = dp(48)
+            topMargin = dp(52)
             rightMargin = dp(12)
-            bottomMargin = dp(52)
+            bottomMargin = dp(108)
         })
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        root.addView(timeBarRow, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-            bottomMargin = dp(59)
-        })
-        ViewCompat.setOnApplyWindowInsetsListener(timeBarRow) { v, insets ->
-            val safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.navigationBars())
-            v.setPadding(dp(10) + safe.left, 0, dp(10) + safe.right, 0)
-            insets
+        // Anchor timestamps strictly inside PlayerView's bottom controller container right above exo_progress
+        val progressBar = view.findViewById<View>(androidx.media3.ui.R.id.exo_progress)
+        val controllerBottomContainer = progressBar?.parent as? ViewGroup
+        if (controllerBottomContainer != null) {
+            timeBarRow.alpha = 1f
+            timeBarRow.visibility = View.VISIBLE
+            controllerBottomContainer.addView(
+                timeBarRow,
+                FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                    bottomMargin = dp(60)
+                }
+            )
+            // Lock timeBarRow frame-for-frame to exo_progress during Media3 slide/fade animations
+            progressBar.viewTreeObserver.addOnPreDrawListener {
+                if (timeBarRow.translationY != progressBar.translationY) {
+                    timeBarRow.translationY = progressBar.translationY
+                }
+                if (timeBarRow.alpha != progressBar.alpha) {
+                    timeBarRow.alpha = progressBar.alpha
+                }
+                val wantVis = if (current != null && !mini && !screenLocked) progressBar.visibility else View.GONE
+                if (timeBarRow.visibility != wantVis) {
+                    timeBarRow.visibility = wantVis
+                }
+                true
+            }
+            ViewCompat.setOnApplyWindowInsetsListener(timeBarRow) { v, _ ->
+                // Align symmetrically with exo_progress left/right margins (6dp) so left timestamp sits flush-left
+                v.setPadding(dp(6), 0, dp(6), 0)
+                ViewCompat.onApplyWindowInsets(v, WindowInsetsCompat.CONSUMED)
+            }
+            timeBarRow.setPadding(dp(6), 0, dp(6), 0)
+        } else {
+            root.addView(timeBarRow, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                bottomMargin = dp(59)
+            })
         }
+        braveRotate = BraveRotateButton(this) { targetOrientation ->
+            if (current != null && !mini && !isAudioOnlyItem) {
+                manualOrientation = targetOrientation
+                val targetIsPort = targetOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT ||
+                    targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                layoutTopBarForOrientation(targetIsPort)
+            } else {
+                uiManualOrientation = targetOrientation
+            }
+            suppressSensorUntilMs = SystemClock.elapsedRealtime() + 1200L
+            requestedOrientation = targetOrientation
+        }
+        root.addView(braveRotate.view, braveRotate.layoutParams(this, dp(72), dp(14)))
+        OledToast.attach(root)
         root.addView(leftSeekHud, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(84)
         })
@@ -1338,9 +1445,15 @@ class MainActivity : ComponentActivity() {
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
+                // Never rotate or suggest rotation while QR scanner is active
+                if (::pcConnect.isInitialized && pcConnect.visibility == View.VISIBLE) {
+                    braveRotate.hide()
+                    return
+                }
                 val zone = when {
-                    orientation in 0..26 || orientation >= 334 -> 1
-                    orientation in 64..116 || orientation in 244..296 -> 2
+                    orientation in 0..26 || orientation >= 334 -> 1 // portrait
+                    orientation in 64..116 -> 3 // reverse-landscape (phone rotated right)
+                    orientation in 244..296 -> 2 // landscape (phone rotated left)
                     else -> 0
                 }
                 if (zone == 0) {
@@ -1361,32 +1474,50 @@ class MainActivity : ComponentActivity() {
                 if (now - pendingSensorSinceMs < 420L) return
                 val prevZone = lastSensorZone
                 lastSensorZone = zone
-                if (current == null || mini || isInPictureInPictureMode || isAudioOnlyItem) {
-                    if (isSystemAutoRotateOn() && uiManualOrientation == null && !isInPictureInPictureMode && prevZone != 0 && prevZone != zone) {
-                        val uiTarget = if (zone == 2) {
-                            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-                        } else {
-                            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                if (prevZone == zone) return
+
+                val targetOrientation = when (zone) {
+                    3 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    2 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                val curRot = if (Build.VERSION.SDK_INT >= 30) display?.rotation ?: android.view.Surface.ROTATION_0
+                else @Suppress("DEPRECATION") windowManager.defaultDisplay.rotation
+                val currentZone = when (curRot) {
+                    android.view.Surface.ROTATION_90 -> 2
+                    android.view.Surface.ROTATION_270 -> 3
+                    else -> 1
+                }
+
+                if (isSystemAutoRotateOn()) {
+                    braveRotate.hide()
+                    if (current == null || mini || isInPictureInPictureMode || isAudioOnlyItem) {
+                        uiManualOrientation = null
+                        if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_FULL_USER) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                         }
-                        if (requestedOrientation != uiTarget) {
-                            requestedOrientation = uiTarget
+                    } else if (!screenLocked) {
+                        manualOrientation = null
+                        if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_FULL_USER) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                         }
+                        layoutTopBarForOrientation(zone == 1)
                     }
                     return
                 }
-                if (screenLocked) return
-                if (prevZone != 0 && prevZone != zone) {
-                    manualOrientation = null
-                    val target = if (zone == 1) {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }
-                    if (requestedOrientation != target) {
-                        requestedOrientation = target
-                        layoutTopBarForOrientation(zone == 1)
-                        Log.i(TAG, "gyro orientation -> ${if (zone == 1) "PORTRAIT" else "LANDSCAPE"}")
-                    }
+
+                // System Auto-Rotate is LOCKED: show Brave-style floating rotate button when tilted into a new orientation
+                if (isInPictureInPictureMode || screenLocked) {
+                    braveRotate.hide()
+                    return
+                }
+                if (zone != currentZone) {
+                    val isVideoFs = current != null && !mini && !isAudioOnlyItem
+                    val bottomOffset = if (isVideoFs) dp(92) else dp(28)
+                    braveRotate.updateBottomMargin(bottomOffset, dp(14))
+                    braveRotate.suggest(targetOrientation)
+                } else {
+                    braveRotate.hide()
                 }
             }
         }
@@ -1441,6 +1572,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         orientationListener?.disable()
+        if (::braveRotate.isInitialized) braveRotate.hide()
+        if (::videoController.isInitialized) videoController.enforceHeadroom(false)
         if (::pcConnect.isInitialized) pcConnect.stopCameraScanner()
         if (!(isCurrentMediaFromPc() && player.isPlaying)) {
             stopPcPoll()
@@ -1587,6 +1720,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showLibrary() {
+        if (::braveRotate.isInitialized) braveRotate.hide()
         hdrMediaGen++
         decoderOutputStillHdr = false
         current = null
@@ -1604,7 +1738,7 @@ class MainActivity : ComponentActivity() {
         configuredCodecHdr = null
         hdrTimingPending = false
         hdrAvailable = false
-        syncVideoOutputSurface(useFallbackTexture = false)
+        if (::videoController.isInitialized) videoController.enforceHeadroom(false)
         manualOrientation = null
         uiManualOrientation = null
         orientationAppliedForTracks = false
@@ -1679,7 +1813,38 @@ class MainActivity : ComponentActivity() {
 
     private fun watchPlayer() {
         player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (::videoController.isInitialized) {
+                    videoController.resetDynamicHistory()
+                }
+                if (shouldRampOnFirstFrame) {
+                    shouldRampOnFirstFrame = false
+                    rampAudioVolumeIn()
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (::videoController.isInitialized &&
+                    (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+                ) {
+                    videoController.resetDynamicHistory()
+                }
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (::videoController.isInitialized) {
+                    videoController.resetDynamicHistory()
+                }
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (::videoController.isInitialized) {
+                    videoController.updateVideoSize(videoSize.width, videoSize.height)
+                }
                 stats.displayWidth = videoSize.width
                 stats.displayHeight = videoSize.height
                 stats.pixelAspectRatio = videoSize.pixelWidthHeightRatio
@@ -1717,7 +1882,8 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
-                // Skip detection while track list is still empty during initial load
+                // Skip stale/empty track callbacks before media preparation completes
+                if (current == null || player.playbackState == Player.STATE_IDLE) return
                 if (tracks.groups.isNotEmpty()) {
                     val hasVideo = tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.length > 0 }
                     val hasAudio = tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.length > 0 }
@@ -1729,8 +1895,8 @@ class MainActivity : ComponentActivity() {
                         enforceZOrder()
                         updateKeepScreenOn()
                         updatePip()
-                        if (manualOrientation == null && !mini && !isInPictureInPictureMode) {
-                            requestedOrientation = defaultUiOrientation()
+                        if (manualOrientation == null && !mini && !isInPictureInPictureMode && isSystemAutoRotateOn()) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                         }
                     } else if (!detectedAudioOnly && isAudioOnlyItem && hasVideo) {
                         isAudioOnlyItem = false
@@ -1767,22 +1933,23 @@ class MainActivity : ComponentActivity() {
                     pcConnected = false
                     pcAuthenticated = false
                     library.setPcConnected(false, "")
-                    Toast.makeText(
+                    OledToast.show(
                         this@MainActivity,
                         "PC Bridge disconnected",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        OledToast.LENGTH_LONG
+                    )
                     return
                 }
-                Toast.makeText(
+                OledToast.show(
                     this@MainActivity,
                     "Can't play: ${error.errorCodeName}",
-                    Toast.LENGTH_LONG
-                ).show()
+                    OledToast.LENGTH_LONG
+                )
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
+                    if (::videoController.isInitialized) videoController.resetDynamicHistory()
                     val vf = player.videoFormat
                     if (vf != null && vf.width > 0 && vf.height > 0) {
                         refreshQualityBadge(vf.width, vf.height)
@@ -2565,10 +2732,14 @@ class MainActivity : ComponentActivity() {
         syncCenterButtons()
 
         val ccDefault = view.findViewById<View>(androidx.media3.ui.R.id.exo_subtitle)
+        ccDefault.visibility = View.GONE
         val bar = ccDefault.parent as ViewGroup
         // Hide Media3's default buttons & overflow so we render a single clean YouTube-style floating pill
         for (i in 0 until bar.childCount) bar.getChildAt(i).visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_extra_controls)?.visibility = View.GONE
         view.findViewById<View>(androidx.media3.ui.R.id.exo_extra_controls_scroll_view)?.visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_position)?.visibility = View.GONE
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_duration)?.visibility = View.GONE
 
         lateinit var loopBtn: ImageButton
         loopBtn = icon(R.drawable.ic_loop, "Loop") {
@@ -2661,7 +2832,7 @@ class MainActivity : ComponentActivity() {
                     showVideo(false)
                     player.play()
                     moveTaskToBack(false) // closes the window, sound carries on
-                    Toast.makeText(context, "Audio only. Open AnyVideo to see video", Toast.LENGTH_SHORT).show()
+                    OledToast.show(context, "Audio only. Open AnyVideo to see video", OledToast.LENGTH_SHORT)
                 }
                 2 -> player.seekBack()
                 3 -> if (player.isPlaying) player.pause() else player.play()
@@ -2672,6 +2843,7 @@ class MainActivity : ComponentActivity() {
 
     private fun minimize(animate: Boolean = true) {
         if (current == null || mini) return
+        if (::braveRotate.isInitialized) braveRotate.hide()
         setScreenLock(false)
         mini = true
         manualOrientation = null
@@ -2826,6 +2998,7 @@ class MainActivity : ComponentActivity() {
 
     private fun prepareForPip() {
         if (current == null) return
+        if (::braveRotate.isInitialized) braveRotate.hide()
         if (mini) wasMiniBeforePip = true
         setScreenLock(false)
         fitMode = FitMode.FIT
@@ -2987,82 +3160,69 @@ class MainActivity : ComponentActivity() {
         Log.i(
             TAG,
             "hdr state available=$hdrAvailable displayHdr=$displaySupportsHdr " +
-                "detected=$detectedHdr mode=${if (hdrModeEnabled && displaySupportsHdr) "HDR" else "SDR"} " +
-                "swFallbackTex=$activeVideoOutputIsTexture"
+                "detected=$detectedHdr mode=${if (hdrModeEnabled && displaySupportsHdr) "HDR" else "SDR"}"
         )
     }
 
-    private fun ensureSdrFallbackTextureView(): android.view.TextureView? {
-        sdrFallbackTextureView?.let { return it }
-        val cf = view.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame) ?: return null
-        val tv = android.view.TextureView(this).apply {
-            visibility = View.GONE
-        }
-        cf.addView(tv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-        sdrFallbackTextureView = tv
-        return tv
-    }
-
-    private fun syncVideoOutputSurface(useFallbackTexture: Boolean) {
-        val sv = view.videoSurfaceView as? android.view.SurfaceView
-        if (useFallbackTexture) {
-            val tv = ensureSdrFallbackTextureView()
-            if (tv != null) {
-                if (sv != null && sv.visibility != View.GONE) sv.visibility = View.GONE
-                if (tv.visibility != View.VISIBLE) tv.visibility = View.VISIBLE
-                if (!activeVideoOutputIsTexture) {
-                    activeVideoOutputIsTexture = true
-                    player.setVideoTextureView(tv)
-                    Log.i(TAG, "hdr->sdr compositor TextureView tone-map fallback active")
-                }
-                return
-            }
-        }
-        val wasTexture = activeVideoOutputIsTexture
-        activeVideoOutputIsTexture = false
-        sdrFallbackTextureView?.let { tv ->
-            if (tv.visibility != View.GONE) tv.visibility = View.GONE
-        }
-        if (sv != null) {
-            if (sv.visibility != View.VISIBLE) sv.visibility = View.VISIBLE
-            if (wasTexture) {
-                player.setVideoSurfaceView(sv)
-            }
-        }
-    }
-
     /**
-     * Unified HDR/SDR pipeline for MediaTek (c2.mtk.*) & Snapdragon (c2.qti.*):
-     * - HDR ON (hdrAvailable && displaySupportsHdr && hdrModeEnabled): zero-copy SurfaceView + Window COLOR_MODE_HDR (headroom 0f) + native PQ/HLG output.
-     * - SDR ON: Window COLOR_MODE_DEFAULT (headroom 1f) + MediaFormat KEY_COLOR_TRANSFER_REQUEST = COLOR_TRANSFER_SDR_VIDEO with full BT.2020/PQ/HLG/SEI metadata.
-     *   If onOutputFormatChanged reveals the vendor decoder ignored KEY_COLOR_TRANSFER_REQUEST (e.g. c2.qti.* outputting ST2084/HLG), automatically route SDR output
-     *   through RenderEngine TextureView tone-mapping so SDR is never washed-out or stuck in HDR.
+     * Unified Mode A / Mode B HDR pipeline:
+     * - Mode A (Native HDR): fresh SurfaceView + MediaCodec direct + API 35+ SurfaceView.setDesiredHdrHeadroom(0f) + COLOR_MODE_HDR.
+     * - Mode B (Custom Shader SDR): fresh SurfaceView + warm EGL14/GLES31 shader thread (GL_EXT_YUV_target / OES + BT.2390) + headroom 1.0f + COLOR_MODE_DEFAULT.
+     * - Mini-Player, Home/Library, onPause, onStop, onDestroy: ALWAYS force headroom 1.0f + COLOR_MODE_DEFAULT (vivid SDR Home UI).
      */
     private fun syncHdrDisplayState() {
         val effectiveHdr = hdrAvailable && displaySupportsHdr && !isAudioOnlyItem
-        val playbackVisible = current != null && !isAudioOnlyItem && !audioOnly && !mini && !isInPictureInPictureMode
-        val hdrActive = playbackVisible && effectiveHdr && hdrModeEnabled
+        val playbackVisible = current != null && !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
+        val isFullscreen = playbackVisible && !mini
 
-        applyWindowHdr(hdrActive)
-        stats.windowHdrMode = hdrActive
+        val targetMode = when {
+            !playbackVisible -> ActiveRenderMode.MODE_A_NATIVE_SDR
+            // Mini-player over Home screen MUST use Mode B SDR tone-mapping with headroom locked to 1.0f
+            mini && (hdrAvailable || madvrSettings.outputMode == OutputMode.CUSTOM_SDR) -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
+            mini -> ActiveRenderMode.MODE_A_NATIVE_SDR
+            madvrSettings.outputMode == OutputMode.CUSTOM_SDR -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
+            madvrSettings.outputMode == OutputMode.NATIVE_HDR -> {
+                if (effectiveHdr) ActiveRenderMode.MODE_A_NATIVE_HDR else ActiveRenderMode.MODE_A_NATIVE_SDR
+            }
+            // OutputMode.AUTO (Smart Bypass)
+            effectiveHdr && hdrModeEnabled -> ActiveRenderMode.MODE_A_NATIVE_HDR
+            hdrAvailable -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
+            else -> ActiveRenderMode.MODE_A_NATIVE_SDR
+        }
 
-        if (current == null || !effectiveHdr) {
+        val allowHdrHeadroom = isFullscreen && targetMode == ActiveRenderMode.MODE_A_NATIVE_HDR && effectiveHdr
+        if (::videoController.isInitialized) {
+            val meta = com.example.nordplayer.render.HdrColorMetadata.from(
+                format = player.videoFormat,
+                bitstreamHint = streamHdrInfo,
+                detectedTag = streamDetectedHdr
+            )
+            videoController.updateMetadata(meta)
+            videoController.updateSettings(madvrSettings)
+            videoController.applyMode(targetMode, allowHdrHeadroom = allowHdrHeadroom)
+            val vf = player.videoFormat
+            if (vf != null && vf.frameRate > 1f) {
+                videoController.updateFrameRateHint(vf.frameRate * playbackSpeed)
+            }
+        }
+        applyWindowHdr(allowHdrHeadroom)
+        stats.windowHdrMode = allowHdrHeadroom
+
+        if (current == null || (!hdrAvailable && madvrSettings.outputMode != OutputMode.CUSTOM_SDR)) {
             hdrBtn.text = "SDR"
             hdrBtn.setTextColor(Color.WHITE)
             hdrBtn.alpha = 0.45f
         } else {
-            hdrBtn.text = if (hdrModeEnabled) "HDR" else "SDR"
-            hdrBtn.setTextColor(if (hdrModeEnabled) ACCENT else Color.WHITE)
+            val isModeB = targetMode == ActiveRenderMode.MODE_B_CUSTOM_SHADER
+            hdrBtn.text = when {
+                allowHdrHeadroom -> "HDR"
+                isModeB -> "SDR★"
+                else -> "SDR"
+            }
+            hdrBtn.setTextColor(if (allowHdrHeadroom || isModeB) ACCENT else Color.WHITE)
             hdrBtn.alpha = 1f
         }
         refreshSpecBar()
-
-        val useSdrFallbackTexture = playbackVisible && effectiveHdr && !hdrModeEnabled && decoderOutputStillHdr
-        syncVideoOutputSurface(useSdrFallbackTexture)
-
-        if (playbackVisible && effectiveHdr && configuredCodecHdr != null && configuredCodecHdr != hdrModeEnabled) {
-            reconfigureVideoForHdrMode()
-        }
     }
 
     private fun refreshSpecBar() {
@@ -3100,26 +3260,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyWindowHdr(enableHdr: Boolean) {
-        val on = enableHdr && current != null && !isAudioOnlyItem && hdrAvailable && displaySupportsHdr
+        val on = enableHdr && current != null && !isAudioOnlyItem && !mini && hdrAvailable && displaySupportsHdr
         if (lastAppliedWindowHdr == on) return
         lastAppliedWindowHdr = on
-        if (Build.VERSION.SDK_INT >= 26) {
-            val targetMode = if (on) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
-            if (window.colorMode != targetMode) {
-                window.colorMode = targetMode
+        if (::videoController.isInitialized) {
+            videoController.enforceHeadroom(on)
+        } else {
+            if (Build.VERSION.SDK_INT >= 26) {
+                val targetMode = if (on) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+                if (window.colorMode != targetMode) window.colorMode = targetMode
             }
-        }
-        if (Build.VERSION.SDK_INT >= 35) {
-            try {
-                // Window.setDesiredHdrHeadroom(float): 0f = system auto full HDR peak, 1f = SDR headroom clamp
-                val m = window.javaClass.getMethod("setDesiredHdrHeadroom", Float::class.javaPrimitiveType)
-                m.invoke(window, if (on) 0f else 1f)
-            } catch (_: Exception) {
+            if (Build.VERSION.SDK_INT >= 35) {
                 try {
-                    val f = WindowManager.LayoutParams::class.java.getField("desiredHdrHeadroom")
-                    window.attributes = window.attributes.apply {
-                        f.setFloat(this, if (on) 0f else 1f)
-                    }
+                    window.desiredHdrHeadroom = if (on) 0f else 1.0f
                 } catch (_: Exception) {
                 }
             }
@@ -3153,52 +3306,41 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleHdrMode() {
         if (!hdrAvailable || isAudioOnlyItem) {
-            Toast.makeText(this, "This video is SDR only", Toast.LENGTH_SHORT).show()
+            OledToast.show(this, "This video is SDR only", OledToast.LENGTH_SHORT)
             return
         }
         if (!displaySupportsHdr) {
-            Toast.makeText(this, "This screen supports SDR only", Toast.LENGTH_SHORT).show()
+            OledToast.show(this, "This screen supports SDR only", OledToast.LENGTH_SHORT)
             return
         }
-        hdrModeEnabled = !hdrModeEnabled
+        // Instant Mode A <-> Mode B swap (zero MediaCodec restart, preserves 400 MB buffer!)
+        val nextHdr = !(hdrModeEnabled && madvrSettings.outputMode != OutputMode.CUSTOM_SDR)
+        hdrModeEnabled = nextHdr
+        val nextOut = if (nextHdr) OutputMode.NATIVE_HDR else OutputMode.CUSTOM_SDR
+        madvrSettings = madvrSettings.copy(outputMode = nextOut)
+        MadvrSettings.save(this, madvrSettings)
         syncHdrDisplayState()
-        showHud(if (hdrModeEnabled) "HDR mode ON" else "SDR tone-map ON")
+        showHud(if (nextHdr) "Mode A: Native HDR" else "Mode B: Custom Shader SDR")
+    }
+
+    private fun rampAudioVolumeIn(durationMs: Long = 35L) {
+        if (!::player.isInitialized) return
+        audioRampAnimator?.cancel()
+        player.volume = 0f
+        audioRampAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            addUpdateListener { anim ->
+                if (!isDestroyed && ::player.isInitialized) {
+                    player.volume = anim.animatedValue as Float
+                }
+            }
+            start()
+        }
     }
 
     private fun reconfigureVideoForHdrMode() {
-        hdrSwitchStartMs = SystemClock.elapsedRealtime()
-        hdrStageReleaseMs = -1L
-        hdrStageConfigMs = -1L
-        hdrStageDecoderInitMs = -1L
-        hdrTimingPending = true
-        decoderOutputStillHdr = false
-        val pos = player.currentPosition.coerceAtLeast(0L)
-        val vr = videoRendererRef
-        if (vr != null && player.playbackState != Player.STATE_IDLE && lastMediaSource != null) {
-            // Update expected target immediately so intermediate state callbacks do not queue a duplicate restart
-            configuredCodecHdr = hdrModeEnabled && displaySupportsHdr
-            // Ensure SurfaceView is active before re-creating the video codec (especially HDR <- SDR fallback)
-            syncVideoOutputSurface(useFallbackTexture = false)
-            // Decoder-only restart: release only the video MediaCodec and seek within existing RAM/back-buffer
-            // without tearing down ExoPlayer, the HTTP/File source, or the 400 MB LoadControl buffer.
-            player.createMessage(vr)
-                .setType(MSG_RELEASE_VIDEO_CODEC)
-                .send()
-            player.seekTo(pos)
-            Log.i(TAG, "hdr decoder-only restart queued at pos=$pos hdrMode=$hdrModeEnabled")
-            return
-        }
-        val src = lastMediaSource ?: return
-        val resume = player.playWhenReady
-        val savedTracks = player.trackSelectionParameters
-        configuredCodecHdr = hdrModeEnabled && displaySupportsHdr
-        syncVideoOutputSurface(useFallbackTexture = false)
-        player.stop()
-        player.setMediaSource(src, pos)
-        player.trackSelectionParameters = savedTracks
-        player.prepare()
-        player.playWhenReady = resume
-        Log.i(TAG, "hdr full-pipeline restart fallback at pos=$pos hdrMode=$hdrModeEnabled")
+        // Instant swap via VideoSurfaceController — no decoder restart!
+        syncHdrDisplayState()
     }
 
     private fun hasHardwareDecoder(mime: String): Boolean {
@@ -3225,7 +3367,7 @@ class MainActivity : ComponentActivity() {
         }
         if (hasAc4Only) {
             dolbyWarnedUri = uri
-            Toast.makeText(this, "Dolby AC-4 audio isn't supported on this device", Toast.LENGTH_LONG).show()
+            OledToast.show(this, "Dolby AC-4 audio isn't supported on this device", OledToast.LENGTH_LONG)
             return
         }
         for (g in tracks.groups) {
@@ -3236,18 +3378,18 @@ class MainActivity : ComponentActivity() {
                     dolbyWarnedUri = uri
                     val codecs = f.codecs.orEmpty().lowercase(Locale.US)
                     if (codecs.startsWith("dvhe.05") || codecs.startsWith("dvh1.05")) {
-                        Toast.makeText(
+                        OledToast.show(
                             this,
                             "Dolby Vision Profile 5 requires a native DV hardware decoder",
-                            Toast.LENGTH_LONG
-                        ).show()
+                            OledToast.LENGTH_LONG
+                        )
                     } else {
                         if (streamDetectedHdr == null) streamDetectedHdr = "HDR10"
-                        Toast.makeText(
+                        OledToast.show(
                             this,
                             "Dolby Vision -> playing HDR10 base layer",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                            OledToast.LENGTH_SHORT
+                        )
                     }
                     return
                 }
@@ -3324,7 +3466,7 @@ class MainActivity : ComponentActivity() {
         if (longSide > 2048 && !hasHwAv1 && av1WarnedUri != current) {
             av1WarnedUri = current
             Log.w(TAG, "4K AV1 SW decode fallback (${vf.width}x${vf.height}) on device without HW AV1")
-            Toast.makeText(this, "4K AV1 uses CPU software decode on this device", Toast.LENGTH_LONG).show()
+            OledToast.show(this, "4K AV1 uses CPU software decode on this device", OledToast.LENGTH_LONG)
         }
     }
 
@@ -3497,6 +3639,7 @@ class MainActivity : ComponentActivity() {
     private fun setScreenLock(locked: Boolean) {
         if (screenLocked == locked) return
         screenLocked = locked
+        if (locked && ::braveRotate.isInitialized) braveRotate.hide()
         unlockChip.removeCallbacks(hideUnlockChip)
         if (locked) {
             setOverlayControlsVisible(false)
@@ -3528,6 +3671,10 @@ class MainActivity : ComponentActivity() {
     private fun setSpeed(speed: Float, showNotice: Boolean = true) {
         playbackSpeed = speed
         player.setPlaybackSpeed(speed)
+        if (::videoController.isInitialized) {
+            val fps = player.videoFormat?.frameRate ?: 0f
+            if (fps > 1f) videoController.updateFrameRateHint(fps * speed)
+        }
         val text = when (speed) {
             0.5f -> "0.5×"
             0.75f -> "0.75×"
@@ -3554,17 +3701,33 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    // Rapid taps: seek at once for the first, then only to the newest target every 250 ms.
+    // Rapid taps: seek immediately on first tap (0 ms), coalesce rapid taps to 80 ms with CLOSEST_SYNC,
+    // and restore SeekParameters.DEFAULT once scrubbing settles.
     private var queuedSeekMs: Long? = null
     private var lastIssuedSeekMs = 0L
     private var queuedSeekItem: androidx.media3.common.MediaItem? = null
+    private val restoreDefaultSeekParams = Runnable {
+        if (scrubbingPosMs == null) {
+            val want = lastSeekTargetMs
+            lastSeekTargetMs = -1L
+            player.setSeekParameters(SeekParameters.DEFAULT)
+            if (want >= 0L && kotlin.math.abs(player.currentPosition - want) > 1500L) {
+                player.seekTo(want)
+                rampAudioVolumeIn()
+            }
+        }
+    }
     private val issueQueuedSeek = Runnable {
         val target = queuedSeekMs ?: return@Runnable
         queuedSeekMs = null
         if (player.currentMediaItem !== queuedSeekItem) return@Runnable
         lastIssuedSeekMs = SystemClock.elapsedRealtime()
+        lastSeekTargetMs = target
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         player.seekTo(target)
         refreshTimestamps()
+        view.removeCallbacks(restoreDefaultSeekParams)
+        view.postDelayed(restoreDefaultSeekParams, 350L)
     }
 
     private fun coalescedSeekBy(deltaMs: Long) {
@@ -3575,7 +3738,7 @@ class MainActivity : ComponentActivity() {
         queuedSeekItem = player.currentMediaItem
         queuedSeekMs = dest
         view.removeCallbacks(issueQueuedSeek)
-        val wait = 250L - (SystemClock.elapsedRealtime() - lastIssuedSeekMs)
+        val wait = 80L - (SystemClock.elapsedRealtime() - lastIssuedSeekMs)
         if (wait <= 0) issueQueuedSeek.run() else view.postDelayed(issueQueuedSeek, wait)
     }
 
@@ -3672,7 +3835,7 @@ class MainActivity : ComponentActivity() {
             enforceZOrder()
             syncBackCallbacks()
             if (wasPlayingTarget) {
-                Toast.makeText(this, "$toastMsg — playback stopped", Toast.LENGTH_SHORT).show()
+                OledToast.show(this, "$toastMsg — playback stopped", OledToast.LENGTH_SHORT)
             }
         } else {
             handlePcSessionEnded(if (wasPlayingTarget) "$toastMsg — playback stopped" else toastMsg)
@@ -3692,7 +3855,7 @@ class MainActivity : ComponentActivity() {
         if (current == null || mini) {
             library.refresh(hasVideoAccess(), hasAudioAccess())
         }
-        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+        OledToast.show(this, toastMsg, OledToast.LENGTH_SHORT)
     }
 
     private fun showPcBrowserUi(resetToRoot: Boolean = false, refreshAfterReconnect: Boolean = false, host: String = pcHostName) {
@@ -3703,6 +3866,7 @@ class MainActivity : ComponentActivity() {
         pcBrowser.alpha = 1f
         pcBrowser.setBottomSpace(if (mini) dp(160) else 0)
         if (current == null || mini) requestedOrientation = defaultUiOrientation()
+        else requestedOrientation = if (isSystemAutoRotateOn()) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else autoOrientationForCurrentMedia()
         enforceZOrder()
         syncBackCallbacks()
         // Preserve the user's currently open PC folder instead of forcing back to root/original folder
@@ -3720,11 +3884,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPcConnectUi(preScanned: List<DiscoveredPc> = emptyList()) {
+        if (::braveRotate.isInitialized) braveRotate.hide()
         pcBrowser.visibility = View.GONE
         pcConnect.visibility = View.VISIBLE
         pcConnect.alpha = 1f
         pcConnect.setBottomSpace(if (mini) dp(160) else 0)
-        if (current == null || mini) requestedOrientation = defaultUiOrientation()
+        // Lock QR scanner strictly to portrait so Camera2 preview never freezes sideways
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         enforceZOrder()
         syncBackCallbacks()
         pcConnect.showAndScan(preScanned)
@@ -4083,44 +4249,51 @@ class MainActivity : ComponentActivity() {
 
     private fun setOverlayControlsVisible(visible: Boolean, animate: Boolean = true) {
         topBar.animate().cancel()
-        timeBarRow.animate().cancel()
+        val timeBarAttachedToController = timeBarRow.parent !== root
+        if (!timeBarAttachedToController) timeBarRow.animate().cancel()
         if (visible) {
             val needFadeIn = topBar.visibility != View.VISIBLE || topBar.alpha < 0.95f
             if (needFadeIn && animate) {
                 topBar.alpha = 0f
-                timeBarRow.alpha = 0f
+                if (!timeBarAttachedToController) timeBarRow.alpha = 0f
             } else {
                 topBar.alpha = 1f
-                timeBarRow.alpha = 1f
+                if (!timeBarAttachedToController) timeBarRow.alpha = 1f
             }
             topBar.visibility = View.VISIBLE
             timeBarRow.visibility = View.VISIBLE
             topBar.bringToFront()
-            timeBarRow.bringToFront()
+            if (!timeBarAttachedToController) timeBarRow.bringToFront()
             timeBarRow.removeCallbacks(tickTimeRow)
             tickTimeRow.run()
             if (needFadeIn && animate) {
                 topBar.animate().alpha(1f).setDuration(240L).setInterpolator(smoothEase).start()
-                timeBarRow.animate().alpha(1f).setDuration(240L).setInterpolator(smoothEase).start()
+                if (!timeBarAttachedToController) {
+                    timeBarRow.animate().alpha(1f).setDuration(240L).setInterpolator(smoothEase).start()
+                }
             }
         } else {
             timeBarRow.removeCallbacks(tickTimeRow)
             if (!animate) {
                 topBar.alpha = 0f
-                timeBarRow.alpha = 0f
                 topBar.visibility = View.GONE
-                timeBarRow.visibility = View.GONE
-            } else if (topBar.visibility == View.VISIBLE || timeBarRow.visibility == View.VISIBLE) {
+                if (!timeBarAttachedToController) {
+                    timeBarRow.alpha = 0f
+                    timeBarRow.visibility = View.GONE
+                }
+            } else if (topBar.visibility == View.VISIBLE || (!timeBarAttachedToController && timeBarRow.visibility == View.VISIBLE)) {
                 topBar.animate().alpha(0f).setDuration(220L).setInterpolator(smoothEase)
                     .withEndAction {
                         if (topBar.alpha < 0.05f) topBar.visibility = View.GONE
                     }
                     .start()
-                timeBarRow.animate().alpha(0f).setDuration(220L).setInterpolator(smoothEase)
-                    .withEndAction {
-                        if (timeBarRow.alpha < 0.05f) timeBarRow.visibility = View.GONE
-                    }
-                    .start()
+                if (!timeBarAttachedToController) {
+                    timeBarRow.animate().alpha(0f).setDuration(220L).setInterpolator(smoothEase)
+                        .withEndAction {
+                            if (timeBarRow.alpha < 0.05f) timeBarRow.visibility = View.GONE
+                        }
+                        .start()
+                }
             }
         }
     }
@@ -4185,6 +4358,10 @@ class MainActivity : ComponentActivity() {
             body.addView(sheetChoiceRow("Display / Zoom", fitBtn.text.toString()) {
                 dlg.dismiss()
                 showDisplayDialog()
+            })
+            body.addView(sheetChoiceRow("Video / madVR Settings", madvrSettings.outputMode.label) {
+                dlg.dismiss()
+                showGlobalVideoSettingsDialog()
             })
             if (hdrAvailable) {
                 body.addView(sheetChoiceRow("HDR / SDR Tone Map", hdrBtn.text.toString(), active = hdrModeEnabled) {
@@ -4262,6 +4439,10 @@ class MainActivity : ComponentActivity() {
                 dlg.dismiss()
                 showDisplayDialog()
             })
+            body.addView(sheetChoiceRow("Video / madVR Settings", madvrSettings.outputMode.label) {
+                dlg.dismiss()
+                showGlobalVideoSettingsDialog()
+            })
             body.addView(sheetChoiceRow("Playback Speed", speedBtn.text.toString(), active = playbackSpeed != 1f) {
                 dlg.dismiss()
                 showSpeedDialog()
@@ -4326,6 +4507,7 @@ class MainActivity : ComponentActivity() {
     private fun play(uri: Uri) = play(uri, remoteName = null, remoteSize = -1L, keepQueue = false)
 
     private fun play(uri: Uri, remoteName: String?, remoteSize: Long, keepQueue: Boolean = false) {
+        val reqGen = ++playRequestGen
         current = uri
         val displayTitle = remoteName ?: nameOf(uri)
         if (!keepQueue) {
@@ -4340,6 +4522,7 @@ class MainActivity : ComponentActivity() {
         orientationAppliedForTracks = false
         orientationAppliedForVideo = false
         videoIsPortrait = false
+        if (::braveRotate.isInitialized) braveRotate.hide()
         fitMode = FitMode.FIT
         pinchScale = 1f
         aspectOverride = null
@@ -4348,6 +4531,7 @@ class MainActivity : ComponentActivity() {
         dolbyWarnedUri = null
         resetBrightnessToSystem()
         audioOnly = false
+        isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
         mini = false
         fillScreen()
         pcBrowser.visibility = View.GONE
@@ -4361,24 +4545,37 @@ class MainActivity : ComponentActivity() {
         pcPollConsecutiveFailures = 0
         suppressSensorUntilMs = SystemClock.elapsedRealtime() + 900L
         if (isRemote || hasActivePcState()) startPcPollIfNeeded() else stopPcPoll()
-        if (current != null) view.visibility = View.VISIBLE
-        updateKeepScreenOn()
+        view.visibility = View.VISIBLE
         view.useController = true
-        enforceZOrder()
+        updateKeepScreenOn()
         PlaybackService.attach(this, player)
         backToLibrary.isEnabled = true
-        updateKeepScreenOn()
         hdrMediaGen++
         decoderOutputStillHdr = false
         baseMediaSource = null
         subtitleDataFactory = null
         attachedSubtitles.clear()
         currentLyrics = emptyList()
+        audioCard.visibility = View.GONE
         if (::lyricBar.isInitialized) {
             lyricBar.removeCallbacks(tickLyrics)
             lyricBar.visibility = View.GONE
         }
-        syncVideoOutputSurface(useFallbackTexture = false)
+        // Guarantee fresh video surface attachment via VideoSurfaceController when transitioning from audio-only
+        if (::videoController.isInitialized) {
+            videoController.resetDynamicHistory()
+            if (!isAudioOnlyItem) {
+                videoController.applyMode(
+                    target = when {
+                        mini && (hdrAvailable || madvrSettings.outputMode == OutputMode.CUSTOM_SDR) -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
+                        madvrSettings.outputMode == OutputMode.CUSTOM_SDR -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
+                        else -> ActiveRenderMode.MODE_A_NATIVE_SDR
+                    },
+                    allowHdrHeadroom = false,
+                    forceRecreate = true
+                )
+            }
+        }
         quality.text = "--"
         streamDetectedHdr = null
         streamHdrInfo = null
@@ -4395,39 +4592,50 @@ class MainActivity : ComponentActivity() {
         stats.bitstreamHdr = null
         stats.windowHdrMode = false
         titleText.text = displayTitle
-        isAudioOnlyItem = isLikelyAudioUri(uri, remoteName)
         audioCardMeta.text = "♫  Audio"
-        showVideo(!isAudioOnlyItem)
+        player.stop()
+        player.clearMediaItems()
+        player.setSeekParameters(SeekParameters.DEFAULT)
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isAudioOnlyItem)
+            .build()
         updateAudioOnlyUi()
+        enforceZOrder()
         applySubtitleStyle()
         syncHdrDisplayState()
+        library.refreshQueueUi()
         val srcLabel = when {
             isRemote && uri.host == "127.0.0.1" -> "PC USB Bridge (${pcHostName.ifEmpty { "USB" }})"
             isRemote -> "PC Network (${uri.host ?: "HTTP"})"
             else -> "Local file"
         }
         stats.setFile(uri, knownSize = remoteSize, source = srcLabel)
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-            .build()
-        requestedOrientation = defaultUiOrientation()
-        player.stop()
+        requestedOrientation = if (isSystemAutoRotateOn()) {
+            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        } else {
+            defaultUiOrientation()
+        }
         if (isRemote) {
+            val streamBase = currentPcStreamBaseUrl() ?: pcClient.baseUrl
+            val authHdrs = pcClient.authHeaders(streamBase)
             thread {
-                val analysis = analyzeRemoteMkvSeek(uri.toString())
+                val analysis = analyzeRemoteMkvSeek(uri.toString(), authHdrs)
                 runOnUiThread {
-                    if (current != uri || isDestroyed) return@runOnUiThread
+                    if (playRequestGen != reqGen || current != uri || isDestroyed) return@runOnUiThread
                     Log.i(TAG, "remote seek analysis patches=${analysis.patches.size} hasCues=${analysis.hasCues}")
                     val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
                         .setConnectTimeoutMs(8_000)
                         .setReadTimeoutMs(45_000)
                         .setAllowCrossProtocolRedirects(true)
+                        .setDefaultRequestProperties(authHdrs)
                     val factory: DataSource.Factory = DataSource.Factory {
                         val isUsbLoopback = uri.host == "127.0.0.1"
                         val chunked = ChunkedHttpDataSource(
                             httpFactory.createDataSource(),
-                            initialChunkBytes = 1L * 1024L * 1024L,
-                            streamChunkBytes = if (isUsbLoopback) 16L * 1024L * 1024L else 32L * 1024L * 1024L
+                            initialChunkBytes = 512L * 1024L,
+                            streamChunkBytes = 1L * 1024L * 1024L,
+                            maxStreamChunkBytes = if (isUsbLoopback) 4L * 1024L * 1024L else 8L * 1024L * 1024L
                         )
                         if (analysis.patches.isNotEmpty()) PatchedDataSource(chunked, analysis.patches) else chunked
                     }
@@ -4453,11 +4661,7 @@ class MainActivity : ComponentActivity() {
                     startPreparedMediaSource(composeWithSubtitles(base, httpFactory))
                     if (isAudioOnlyItem) {
                         val lrcUrl = pcBrowser.currentFolderLrcFor(displayTitle)?.toString()
-                        val tok = pcClient.getSessionToken()
-                        val hdrs = if (tok.isNotEmpty()) {
-                            mapOf("X-AnyVideo-Device-Id" to pcClient.deviceId, "X-AnyVideo-Session" to tok)
-                        } else emptyMap()
-                        loadLyricsAsync(displayTitle, null, lrcUrl, hdrs)
+                        loadLyricsAsync(displayTitle, null, lrcUrl, authHdrs)
                     }
                 }
             }
@@ -4466,7 +4670,7 @@ class MainActivity : ComponentActivity() {
         thread {
             val analysis = analyzeMkvSeek(applicationContext, uri)
             runOnUiThread {
-                if (current != uri || isDestroyed) return@runOnUiThread
+                if (playRequestGen != reqGen || current != uri || isDestroyed) return@runOnUiThread
                 val useDirect = analysis.directFile != null
                 val cbrFallback = !analysis.hasCues
                 Log.i(
@@ -4632,7 +4836,7 @@ class MainActivity : ComponentActivity() {
                         if (isDestroyed || hdrMediaGen != gen) return@runOnUiThread
                         currentLyrics = found
                         startLyricsTickerIfReady()
-                        if (found.isEmpty()) Toast.makeText(this, "No lyrics found", Toast.LENGTH_SHORT).show()
+                        if (found.isEmpty()) OledToast.show(this, "No lyrics found", OledToast.LENGTH_SHORT)
                         else showLyricsDialog()
                     }
                 }
@@ -4657,74 +4861,76 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun enqueueEntry(entry: PlaylistEntry, next: Boolean) {
-        if (currentPlaylist.isEmpty() || current == null) {
-            playQueue(listOf(entry), 0)
-            return
-        }
-        val list = currentPlaylist.toMutableList()
-        val insertAt = if (next && currentPlaylistIndex in list.indices) {
-            currentPlaylistIndex + 1
-        } else {
-            list.size
-        }
-        list.add(insertAt, entry)
-        currentPlaylist = list
-        syncCenterButtons()
+    private fun playFromUserQueue(queue: List<PlaylistEntry>, index: Int) {
+        if (queue.isEmpty() || index !in queue.indices) return
+        userQueueIndex = index
+        currentPlaylist = queue
+        currentPlaylistIndex = index
+        val item = queue[index]
+        play(item.uri, remoteName = item.name, remoteSize = item.size, keepQueue = true)
         library.refreshQueueUi()
-        Toast.makeText(this, if (next) "Playing next: ${entry.name}" else "Added to queue: ${entry.name}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun enqueueEntry(entry: PlaylistEntry, next: Boolean) {
+        val insertAt = if (next && userQueueIndex in userQueue.indices) {
+            userQueueIndex + 1
+        } else {
+            userQueue.size
+        }
+        userQueue.add(insertAt, entry)
+        library.refreshQueueUi()
+        OledToast.show(this, if (next) "Playing next: ${entry.name}" else "Added to queue: ${entry.name}", OledToast.LENGTH_SHORT)
     }
 
     private fun shuffleCurrentQueue() {
-        if (currentPlaylist.size <= 1) return
-        val cur = currentPlaylist.getOrNull(currentPlaylistIndex)
-        val rest = currentPlaylist.filterIndexed { i, _ -> i != currentPlaylistIndex }.shuffled()
-        if (cur != null) {
-            currentPlaylist = listOf(cur) + rest
-            currentPlaylistIndex = 0
+        if (userQueue.size <= 1) return
+        val cur = userQueue.getOrNull(userQueueIndex)
+        val rest = userQueue.filterIndexed { i, _ -> i != userQueueIndex }.shuffled()
+        userQueue = if (cur != null) {
+            userQueueIndex = 0
+            (listOf(cur) + rest).toMutableList()
         } else {
-            currentPlaylist = currentPlaylist.shuffled()
+            userQueue.shuffled().toMutableList()
         }
-        syncCenterButtons()
         library.refreshQueueUi()
     }
 
     private fun removeQueueIndex(index: Int) {
-        if (index !in currentPlaylist.indices) return
-        val list = currentPlaylist.toMutableList()
-        list.removeAt(index)
-        currentPlaylist = list
-        if (list.isEmpty()) {
-            currentPlaylistIndex = -1
-        } else if (index < currentPlaylistIndex) {
-            currentPlaylistIndex = (currentPlaylistIndex - 1).coerceAtLeast(0)
-        } else if (index == currentPlaylistIndex) {
-            val nextIdx = index.coerceAtMost(list.lastIndex)
-            currentPlaylistIndex = nextIdx
-            if (current != null) {
-                val item = list[nextIdx]
-                play(item.uri, remoteName = item.name, remoteSize = item.size, keepQueue = true)
-            }
+        if (index !in userQueue.indices) return
+        userQueue.removeAt(index)
+        if (userQueue.isEmpty()) {
+            userQueueIndex = -1
+        } else if (index < userQueueIndex) {
+            userQueueIndex = (userQueueIndex - 1).coerceAtLeast(0)
+        } else if (index == userQueueIndex) {
+            userQueueIndex = -1
         }
-        syncCenterButtons()
+        library.refreshQueueUi()
+    }
+
+    private fun moveQueueItem(from: Int, to: Int) {
+        if (from !in userQueue.indices || to !in userQueue.indices || from == to) return
+        val item = userQueue.removeAt(from)
+        userQueue.add(to, item)
+        userQueueIndex = when {
+            userQueueIndex == from -> to
+            from < userQueueIndex && to >= userQueueIndex -> userQueueIndex - 1
+            from > userQueueIndex && to <= userQueueIndex -> userQueueIndex + 1
+            else -> userQueueIndex
+        }
         library.refreshQueueUi()
     }
 
     private fun clearQueueKeepCurrent() {
-        val cur = currentPlaylist.getOrNull(currentPlaylistIndex)
-        if (cur != null && current != null) {
-            currentPlaylist = listOf(cur)
-            currentPlaylistIndex = 0
-        } else {
-            currentPlaylist = emptyList()
-            currentPlaylistIndex = -1
-        }
-        syncCenterButtons()
+        userQueue.clear()
+        userQueueIndex = -1
         library.refreshQueueUi()
     }
 
     private fun startPreparedMediaSource(mediaSource: MediaSource) {
+        shouldRampOnFirstFrame = true
         lastMediaSource = mediaSource
+        if (::videoController.isInitialized) videoController.resetDynamicHistory()
         player.setMediaSource(mediaSource)
         player.prepare()
         player.play()
@@ -4809,8 +5015,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        audioRampAnimator?.cancel()
         statsPanel.removeCallbacks(updateStats)
         miniProgress.removeCallbacks(tickMiniProgress)
+        view.removeCallbacks(issueQueuedSeek)
+        view.removeCallbacks(restoreDefaultSeekParams)
+        if (::braveRotate.isInitialized) braveRotate.dispose()
+        if (::root.isInitialized) OledToast.detach(root)
+        if (::videoController.isInitialized) videoController.release()
         orientationListener?.disable()
         stopPcPoll()
         if (isFinishing && !isChangingConfigurations) {
