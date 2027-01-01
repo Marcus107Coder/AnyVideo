@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
-VERSION = "1.3"
+VERSION = "1.4"
 APP_NAME = "AnyVideo PC Bridge"
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766

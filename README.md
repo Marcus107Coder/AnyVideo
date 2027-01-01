@@ -35,7 +35,7 @@
   - **Dolby Vision Profiles 4/7/8 Fallback:** Automatically falls back to the HEVC/HDR10 base layer on devices without a native Dolby Vision decoder.
 - **Gyro Rotation + Home Rotate Button:** Accelerometer/gyro orientation tracking inside the player, plus a manual **Rotate** button on both the home screen and player (including PC folder browsing).
 - **Fast Large-File Seeking (`400 MB` Buffer + `ChunkedHttpDataSource`):** Configures a `400 MB` `DefaultLoadControl` buffer (`30s` back-buffer) plus [`MatroskaSeekFix.kt`](app/src/main/java/com/example/nordplayer/MatroskaSeekFix.kt) (`1 MiB` initial / `16 MiB` USB / `32 MiB` Wi-Fi Range windows + Keep-Alive + coalesced scrubbing) for responsive seeking inside 50–90 GB MKV Remuxes.
-- **PC File Bridge (`v1.3` — Windows & Linux):**
+- **PC File Bridge (`v1.4` — Windows & Linux):**
   - Modern True Black PySide6 desktop app ([`pc_bridge_app.py`](pc-bridge/pc_bridge_app.py)) with matching AnyVideo app icon, System Tray controls, Start-on-Boot toggle, fast `mtime`/entry-cached folder indexing, and built-in GitHub update check.
   - **256-Bit Single-Use Secret + QR Pairing (Zero Third-Party Uploads):** Different-Wi-Fi / Remote Tunnel pairing generates a 256-bit random single-use secret embedded in an offline `AV2.` QR code / pasteable pairing token—never published to any online paste service—and rotates automatically after every pairing or shared-folder change.
   - **Least-Privilege Shared Folders & Per-Request Bearer Auth:** Shares only user media folders (`Videos`, `Movies`, `Music`) by default (`share_all = False`), authenticates API requests with per-session Bearer tokens, and limits 6-digit numeric code pairing strictly to USB, local LAN, or Tailscale.
@@ -45,7 +45,8 @@
 ---
 
 ## Downloads
-- **Android APK (`v1.3` — Latest Prebuilt APK):** [`releases/AnyVideo-v1.3.apk`](releases/AnyVideo-v1.3.apk)
+- **Android APK (`v1.4` — Latest Prebuilt APK):** [`releases/AnyVideo-v1.4.apk`](https://github.com/Marcus107Coder/AnyVideo/releases/download/v1.4/AnyVideo-v1.4.apk)
+- **Android APK (`v1.3`):** [`releases/AnyVideo-v1.3.apk`](releases/AnyVideo-v1.3.apk)
 - **Android APK (`v1.2`):** [`releases/AnyVideo-v1.2.apk`](releases/AnyVideo-v1.2.apk)
 - **Android APK (`v1.1`):** [`releases/AnyVideo-v1.1.apk`](releases/AnyVideo-v1.1.apk)
 - **Android APK (`v1.0` Legacy):** [`releases/AnyVideo-v1.0.apk`](releases/AnyVideo-v1.0.apk)

@@ -4421,10 +4421,6 @@ class MainActivity : ComponentActivity() {
                 dlg.dismiss()
                 showDisplayDialog()
             })
-            body.addView(sheetChoiceRow("Picture Settings") {
-                dlg.dismiss()
-                showGlobalVideoSettingsDialog()
-            })
             body.addView(sheetChoiceRow("Playback Speed", speedBtn.text.toString(), active = playbackSpeed != 1f) {
                 dlg.dismiss()
                 showSpeedDialog()
