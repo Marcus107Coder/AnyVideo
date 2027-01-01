@@ -20,6 +20,10 @@
 | :---: | :---: |
 | <img src="docs/screenshots/pc_connect.png" width="230" alt="Connect to PC Screen" /> | <img src="docs/screenshots/audio_player.png" width="230" alt="Audio-Only Playback UI" /> |
 
+| Picture Settings (Home) | Picture Settings (HDR Playback) |
+| :---: | :---: |
+| <img src="docs/screenshots/home_settings.png" width="230" alt="Picture Settings from Home" /> | <img src="docs/screenshots/hdr_settings.png" width="460" alt="Picture Settings during HDR playback" /> |
+
 <p align="center">
   <img src="docs/screenshots/pc_bridge_app.png" width="680" alt="AnyVideo PC Bridge Desktop GUI (True Black OLED)" />
 </p>
