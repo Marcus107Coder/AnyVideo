@@ -29,7 +29,7 @@
             android:launchMode="singleTask"
             android:screenOrientation="fullUser"
             android:supportsPictureInPicture="true"
-            android:windowSoftInputMode="adjustResize"
+            android:windowSoftInputMode="adjustResize|stateAlwaysHidden"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|keyboard|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

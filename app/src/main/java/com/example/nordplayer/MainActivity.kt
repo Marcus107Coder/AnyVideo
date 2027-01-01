@@ -57,7 +57,10 @@ import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -112,10 +115,11 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
-import com.example.nordplayer.render.ActiveRenderMode
-import com.example.nordplayer.render.MadvrSettings
+import com.example.nordplayer.render.RenderBackend
+import com.example.nordplayer.render.RenderRequest
+import com.example.nordplayer.render.chooseBackend
+import com.example.nordplayer.render.VideoSettings
 import com.example.nordplayer.render.OutputMode
-import com.example.nordplayer.render.ShaderPath
 import com.example.nordplayer.render.VideoSettingsSheet
 import com.example.nordplayer.render.VideoSurfaceController
 import java.nio.ByteBuffer
@@ -262,8 +266,44 @@ class MainActivity : ComponentActivity() {
                 pcConnect.onCameraPermissionResult(granted)
             }
         }
+    fun hideKeyboard(view: View? = null) {
+        val focus = view ?: currentFocus
+        val token = focus?.windowToken ?: window.decorView.windowToken
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.insetsController?.hide(WindowInsets.Type.ime())
+            }
+        } catch (_: Exception) {}
+        try {
+            val imm = getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(token, 0)
+        } catch (_: Exception) {}
+        if (focus is EditText) focus.clearFocus()
+        if (::library.isInitialized) library.clearSearchFocus()
+        if (::pcBrowser.isInitialized) pcBrowser.clearSearchFocus()
+        if (::root.isInitialized) {
+            root.isFocusableInTouchMode = true
+            root.requestFocus()
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.action == MotionEvent.ACTION_DOWN) {
+            val v = currentFocus
+            if (v is EditText) {
+                val rect = Rect()
+                v.getGlobalVisibleRect(rect)
+                if (!rect.contains(ev.rawX.toInt(), ev.rawY.toInt())) {
+                    hideKeyboard(v)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     private val pcBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
+            hideKeyboard()
             if (pcConnect.visibility == View.VISIBLE) {
                 pcConnect.stopCameraScanner()
                 pcConnect.visibility = View.GONE
@@ -283,8 +323,8 @@ class MainActivity : ComponentActivity() {
     private var uiManualOrientation: Int? = null
     private var trueBlackOled = true
     private var lastMediaSource: MediaSource? = null
-    private var lastSelfBrightnessWriteMs = 0L
-    private var brightnessRangeLogged = false
+    private var savedPlayerBrightness = -1f
+    private var lastLoggedTrackColorKey = ""
     private fun isSystemAutoRotateOn(): Boolean =
         Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
 
@@ -295,37 +335,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showGlobalVideoSettingsDialog() {
-        VideoSettingsSheet.show(this) { updated ->
-            madvrSettings = updated
-            if (::videoController.isInitialized) {
-                videoController.updateSettings(updated)
-            }
-            if (::stats.isInitialized) {
-                stats.shaderPresetLabel = updated.qualityPreset.label
-                stats.shaderLookLabel = updated.toneMapLook.label
-                stats.shaderBitDepthLabel = updated.bitDepthMode.label
-                stats.shaderTargetNits = updated.targetPeakNits
-            }
-            when (updated.outputMode) {
-                OutputMode.NATIVE_HDR -> hdrModeEnabled = true
-                OutputMode.CUSTOM_SDR -> hdrModeEnabled = false
-                OutputMode.AUTO -> hdrModeEnabled = true
-            }
-            syncHdrDisplayState()
+        hideKeyboard()
+        VideoSettingsSheet.show(this, videoStatusLine()) { updated ->
+            videoSettings = updated
+            syncVideoOutput()
         }
     }
 
     private fun sheetBgColor(): Int = if (trueBlackOled) Color.BLACK else 0xF514121C.toInt()
-
-    private fun applyTrueBlackTheme(on: Boolean) {
-        trueBlackOled = on
-        uiPrefs.edit().putBoolean("true_black_oled", on).apply()
-        if (::root.isInitialized) root.setBackgroundColor(if (on) Color.BLACK else 0xFF0E0C14.toInt())
-        if (::library.isInitialized) library.applyTheme(on)
-        if (::pcBrowser.isInitialized) pcBrowser.applyTheme(on)
-        if (::pcConnect.isInitialized) pcConnect.applyTheme(on)
-        if (::statsTabMedia.isInitialized) styleStatsTabs()
-    }
 
     private val settingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
@@ -356,10 +373,7 @@ class MainActivity : ComponentActivity() {
                 Settings.System.SCREEN_BRIGHTNESS,
                 Settings.System.SCREEN_BRIGHTNESS_MODE,
                 "screen_brightness_float" -> {
-                    if (SystemClock.elapsedRealtime() - lastSelfBrightnessWriteMs > 300L) {
-                        resetBrightnessToSystem()
-                        Log.i(TAG, "system brightness changed ($key) -> resynced to phone slider")
-                    }
+                    // System slider changed; keep per-app savedPlayerBrightness untouched for fullscreen video
                 }
                 else -> {
                     resetBrightnessToSystem()
@@ -380,7 +394,8 @@ class MainActivity : ComponentActivity() {
     private var userQueueIndex = -1
     private lateinit var videoContainer: FrameLayout
     private lateinit var videoController: VideoSurfaceController
-    private var madvrSettings: MadvrSettings = MadvrSettings()
+    private var videoSettings: VideoSettings = VideoSettings()
+    private var activityResumed = false
     private var audioRampAnimator: ValueAnimator? = null
     private var lastSeekTargetMs: Long = -1L
     private var shouldRampOnFirstFrame = false
@@ -460,13 +475,22 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val miniBack = object : OnBackPressedCallback(false) {
-        override fun handleOnBackPressed() = showLibrary()
+        override fun handleOnBackPressed() {
+            hideKeyboard()
+            showLibrary()
+        }
     }
     private val folderBack = object : OnBackPressedCallback(false) {
-        override fun handleOnBackPressed() = library.closeFolder()
+        override fun handleOnBackPressed() {
+            hideKeyboard()
+            library.closeFolder()
+        }
     }
     private val backToLibrary = object : OnBackPressedCallback(false) {
-        override fun handleOnBackPressed() = minimize()
+        override fun handleOnBackPressed() {
+            hideKeyboard()
+            minimize()
+        }
     }
     private enum class FitMode { FIT, CROP, STRETCH, ORIGINAL }
     private var fitMode = FitMode.FIT
@@ -480,20 +504,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var unlockChip: LinearLayout
     private val hideUnlockChip = Runnable { unlockChip.visibility = View.GONE }
     private var hdrAvailable = false
-    private var hdrModeEnabled = true
-    private var configuredCodecHdr: Boolean? = null
     @Volatile private var hdrMediaGen = 0L
-    @Volatile private var decoderOutputStillHdr = false
-    private var lastAppliedWindowHdr: Boolean? = null
+    @Volatile private var lastCodecOutputMediaFormat: MediaFormat? = null
     private val displaySupportsHdr: Boolean by lazy { checkDisplaySupportsHdr() }
     private var streamDetectedHdr: String? = null
     private var streamHdrInfo: HdrBitstreamInfo? = null
     private var videoRendererRef: HdrVideoRenderer? = null
-    private var hdrTimingPending = false
-    private var hdrSwitchStartMs = 0L
-    private var hdrStageReleaseMs = -1L
-    private var hdrStageConfigMs = -1L
-    private var hdrStageDecoderInitMs = -1L
     private var av1WarnedUri: Uri? = null
     private var dolbyWarnedUri: Uri? = null
     private val hasHwAv1 by lazy { hasHardwareDecoder("video/av01") }
@@ -518,55 +534,25 @@ class MainActivity : ComponentActivity() {
         eventListener,
         50
     ) {
-        @Volatile private var awaitingFirstSwitchFrame = false
-
         override fun onOutputFormatChanged(
             format: androidx.media3.common.Format,
             outputMediaFormat: MediaFormat?
         ) {
             super.onOutputFormatChanged(format, outputMediaFormat)
-            val ctInt = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_TRANSFER) == true)
+            val transfer = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_TRANSFER) == true)
                 outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else -1
-            val csInt = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_STANDARD) == true)
-                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) else -1
-            val crInt = if (outputMediaFormat?.containsKey(MediaFormat.KEY_COLOR_RANGE) == true)
-                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) else -1
-            Log.i(
-                TAG,
-                "codec outputFormat transfer=$ctInt standard=$csInt range=$crInt configuredHdr=$configuredCodecHdr"
-            )
             val gen = hdrMediaGen
-            val codecOutputIsHdr = ctInt == MediaFormat.COLOR_TRANSFER_ST2084 ||
-                ctInt == MediaFormat.COLOR_TRANSFER_HLG
-            val needFallback = (configuredCodecHdr == false) && hdrAvailable && codecOutputIsHdr
-            if (needFallback != decoderOutputStillHdr) {
-                decoderOutputStillHdr = needFallback
-                runOnUiThread {
-                    if (!isDestroyed && hdrMediaGen == gen) {
-                        syncHdrDisplayState()
-                    }
-                }
-            }
-        }
-
-        override fun renderOutputBufferV21(
-            codec: MediaCodecAdapter,
-            index: Int,
-            presentationTimeUs: Long,
-            releaseTimeNs: Long
-        ) {
-            super.renderOutputBufferV21(codec, index, presentationTimeUs, releaseTimeNs)
-            if (awaitingFirstSwitchFrame) {
-                awaitingFirstSwitchFrame = false
-                if (hdrTimingPending) {
-                    hdrTimingPending = false
-                    val firstFrameMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
-                    Log.i(
-                        TAG,
-                        "hdr switch COMPLETE mode=${if (hdrModeEnabled) "HDR" else "SDR"} " +
-                            "release=${hdrStageReleaseMs}ms configure=${hdrStageConfigMs}ms " +
-                            "decoderInit=${hdrStageDecoderInitMs}ms firstFrame=${firstFrameMs}ms"
-                    )
+            if (outputMediaFormat != null) lastCodecOutputMediaFormat = outputMediaFormat
+            Log.i(TAG, "codec outputFormat transfer=$transfer")
+            val codecOutputIsHdr = transfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+                transfer == MediaFormat.COLOR_TRANSFER_HLG
+            runOnUiThread {
+                if (isDestroyed || hdrMediaGen != gen) return@runOnUiThread
+                if (codecOutputIsHdr && !hdrAvailable) {
+                    streamDetectedHdr = if (transfer == MediaFormat.COLOR_TRANSFER_HLG) "HLG" else "HDR10"
+                    refreshHdrState()
+                } else {
+                    syncVideoOutput()
                 }
             }
         }
@@ -584,10 +570,8 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             if (statsPanel.visibility != View.VISIBLE) return
             // Read back the tiny 16-byte SSBO ONLY once per second AND ONLY while Stats OSD is open
-            if (::videoController.isInitialized && videoController.activeMode == ActiveRenderMode.MODE_B_CUSTOM_SHADER) {
-                videoController.pollStatsPeakNitsAsync { nits ->
-                    stats.shaderLivePeakNits = nits
-                }
+            if (::videoController.isInitialized && videoController.activeBackend != RenderBackend.DIRECT) {
+                videoController.pollStatsPeakNitsAsync { nits -> stats.shaderLivePeakNits = nits }
             } else {
                 stats.shaderLivePeakNits = 0f
             }
@@ -608,8 +592,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        madvrSettings = MadvrSettings.load(this)
-        hdrModeEnabled = madvrSettings.outputMode != OutputMode.CUSTOM_SDR
+        videoSettings = VideoSettings.load(this)
+        // Older versions remembered a player brightness and forced it on every video
+        uiPrefs.edit().remove("player_screen_brightness").apply()
         seekStepSec = uiPrefs.getInt("seek_step_sec", 10).let { if (it in 5..60 && it % 5 == 0) it else 10 }
         subScale = uiPrefs.getFloat("sub_scale", 1.0f).coerceIn(0.75f, 1.6f)
         subStyleIdx = uiPrefs.getInt("sub_style", 0).coerceIn(0, 2)
@@ -617,12 +602,12 @@ class MainActivity : ComponentActivity() {
         showLiveLyricBar = uiPrefs.getBoolean("show_lyric_bar", true)
         trueBlackOled = true
         uiPrefs.edit().putBoolean("true_black_oled", true).apply()
-        applyWindowHdr(false)
+        setWindowHdr(false)
         registerSystemSyncObservers()
         audio = getSystemService(AudioManager::class.java)
 
         // Phone decoders first, FFmpeg for what they can't handle (DTS, TrueHD...).
-        // Wrap MediaCodecAdapter.Factory so SDR mode requests real hardware PQ/HLG -> SDR tone-mapping.
+        // Wrap MediaCodecAdapter.Factory so decoders always get complete HDR colour metadata.
         val baseCodecFactory = DefaultMediaCodecAdapterFactory(this)
         val hdrAwareCodecFactory = MediaCodecAdapter.Factory { config ->
             val isVideo = config.format.sampleMimeType?.startsWith("video/") == true
@@ -687,8 +672,7 @@ class MainActivity : ComponentActivity() {
                         isDolbyVision
                     )
 
-                // Always supply complete BT.2020 + PQ/HLG + range + CTA-861.3 static SEI metadata in BOTH HDR and SDR modes.
-                // Both c2.mtk.* and c2.qti.* need accurate input metadata so SDR tone-mapping does not output flat/washed-out video.
+                // Always supply complete BT.2020 + PQ/HLG + range + CTA-861.3 static SEI metadata whichever output is chosen.
                 if (streamIsHdr) {
                     if (!mf.containsKey(MediaFormat.KEY_COLOR_STANDARD) ||
                         mf.getInteger(MediaFormat.KEY_COLOR_STANDARD) <= 0
@@ -719,13 +703,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val wantHdr = streamIsHdr && displaySupportsHdr && hdrModeEnabled
-                if (hdrMediaGen == gen) {
-                    configuredCodecHdr = if (streamIsHdr) wantHdr else false
-                    decoderOutputStillHdr = false
-                }
                 if (Build.VERSION.SDK_INT >= 31 && streamIsHdr) {
-                    // ALWAYS keep KEY_COLOR_TRANSFER_REQUEST = 0 so vendor MediaCodec never applies broken SDR tone-mapping
+                    // Ask for untouched PQ/HLG frames; any conversion is done by our own pipeline
                     mf.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, 0)
                 }
                 val req = if (Build.VERSION.SDK_INT >= 31 &&
@@ -820,28 +799,14 @@ class MainActivity : ComponentActivity() {
             0,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
-        videoController = VideoSurfaceController(this, videoContainer, player) { mode, path, computeOk ->
-            runOnUiThread {
-                if (isDestroyed || !::stats.isInitialized) return@runOnUiThread
-                stats.renderModeLabel = mode.label
-                stats.shaderPathLabel = if (mode == ActiveRenderMode.MODE_B_CUSTOM_SHADER) {
-                    "${path.label}${if (computeOk) " + 64-bin" else " (static)"}"
-                } else {
-                    path.label
-                }
-                stats.shaderPresetLabel = madvrSettings.qualityPreset.label
-                stats.shaderLookLabel = madvrSettings.toneMapLook.label
-                stats.shaderBitDepthLabel = madvrSettings.bitDepthMode.label
-                stats.shaderTargetNits = madvrSettings.targetPeakNits
-            }
-        }
+        videoController = VideoSurfaceController(
+            this, videoContainer, player,
+            onStatusChanged = { updateVideoStats() },
+            onFallback = { syncVideoOutput() }
+        )
         player.setVideoFrameMetadataListener { _, releaseTimeNs, _, _ ->
             videoController.updateFrameTimestamp(releaseTimeNs)
         }
-        stats.shaderPresetLabel = madvrSettings.qualityPreset.label
-        stats.shaderLookLabel = madvrSettings.toneMapLook.label
-        stats.shaderBitDepthLabel = madvrSettings.bitDepthMode.label
-        stats.shaderTargetNits = madvrSettings.targetPeakNits
         view.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
                 outline.setRoundRect(0, 0, v.width, v.height, miniCornerRadius)
@@ -1544,6 +1509,7 @@ class MainActivity : ComponentActivity() {
             showVideo(!isAudioOnlyItem)
             view.visibility = View.VISIBLE
             enforceZOrder()
+            if (!mini && !isAudioOnlyItem) restoreSavedPlayerBrightness()
         }
         if (current == null || mini) {
             manualOrientation = null
@@ -1557,7 +1523,8 @@ class MainActivity : ComponentActivity() {
         syncBackCallbacks()
         startPcPollIfNeeded()
         updateKeepScreenOn()
-        syncHdrDisplayState()
+        activityResumed = true
+        syncVideoOutput()
         if (pcConnect.visibility == View.VISIBLE) {
             pcConnect.resumeCameraIfVisible()
         }
@@ -1571,9 +1538,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        activityResumed = false
+        hideKeyboard()
         orientationListener?.disable()
         if (::braveRotate.isInitialized) braveRotate.hide()
-        if (::videoController.isInitialized) videoController.enforceHeadroom(false)
+        setWindowHdr(false)
         if (::pcConnect.isInitialized) pcConnect.stopCameraScanner()
         if (!(isCurrentMediaFromPc() && player.isPlaying)) {
             stopPcPoll()
@@ -1614,6 +1583,7 @@ class MainActivity : ComponentActivity() {
             if (pcConnect.visibility == View.VISIBLE) pcConnect.bringToFront()
             view.bringToFront()
             miniControls.bringToFront()
+            if (::videoController.isInitialized) root.post { videoController.forceRedraw() }
         } else {
             view.bringToFront()
             if (isAudioOnlyItem) audioCard.bringToFront()
@@ -1696,7 +1666,7 @@ class MainActivity : ComponentActivity() {
         audioCard.visibility = View.GONE
         fitBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
         if (::fitIconBtn.isInitialized) fitIconBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
-        hdrBtn.visibility = if (isAudioOnlyItem) View.GONE else View.VISIBLE
+        showHdrButton(!isAudioOnlyItem && player.videoFormat != null, hdrAvailable, hdrAvailable && wantsHdrOutput())
         if (::lyricsBtn.isInitialized) lyricsBtn.visibility = if (isAudioOnlyItem) View.VISIBLE else View.GONE
         if (!isAudioOnlyItem && ::lyricBar.isInitialized) {
             lyricBar.removeCallbacks(tickLyrics)
@@ -1710,7 +1680,7 @@ class MainActivity : ComponentActivity() {
         } else {
             if (::lockBtn.isInitialized) lockBtn.visibility = View.VISIBLE
         }
-        syncHdrDisplayState()
+        syncVideoOutput()
     }
 
     private fun autoOrientationForCurrentMedia(): Int = when {
@@ -1722,7 +1692,6 @@ class MainActivity : ComponentActivity() {
     private fun showLibrary() {
         if (::braveRotate.isInitialized) braveRotate.hide()
         hdrMediaGen++
-        decoderOutputStillHdr = false
         current = null
         lastMediaSource = null
         baseMediaSource = null
@@ -1735,10 +1704,8 @@ class MainActivity : ComponentActivity() {
         }
         streamDetectedHdr = null
         streamHdrInfo = null
-        configuredCodecHdr = null
-        hdrTimingPending = false
+        lastCodecOutputMediaFormat = null
         hdrAvailable = false
-        if (::videoController.isInitialized) videoController.enforceHeadroom(false)
         manualOrientation = null
         uiManualOrientation = null
         orientationAppliedForTracks = false
@@ -1751,7 +1718,8 @@ class MainActivity : ComponentActivity() {
         audioOnly = false
         setScreenLock(false)
         setSpeed(1f, showNotice = false)
-        applyWindowHdr(false)
+        setWindowHdr(false)
+        savedPlayerBrightness = -1f
         resetBrightnessToSystem()
         view.animate().cancel()
         miniControls.animate().cancel()
@@ -1772,7 +1740,7 @@ class MainActivity : ComponentActivity() {
         statsPanel.visibility = View.GONE
         hud.removeCallbacks(hideHud)
         hud.visibility = View.GONE
-        syncHdrDisplayState()
+        syncVideoOutput()
         player.stop()
         player.clearMediaItems()
         // Fully stop background service when user explicitly closes playback
@@ -1987,10 +1955,6 @@ class MainActivity : ComponentActivity() {
                 stats.videoDecoderIsHardware = !software
                 stats.videoDecoder = "$decoderName (${if (software) "software" else "hardware"})"
                 stats.videoActive = true
-                if (hdrTimingPending) {
-                    hdrStageDecoderInitMs = SystemClock.elapsedRealtime() - hdrSwitchStartMs
-                    Log.i(TAG, "hdr stage decoderInit=${hdrStageDecoderInitMs}ms name=$decoderName")
-                }
                 Log.i(TAG, "video decoder ${stats.videoDecoder} initData=${player.videoFormat?.initializationData?.map { it.size }}")
                 refreshHdrState()
             }
@@ -2238,10 +2202,11 @@ class MainActivity : ComponentActivity() {
                 val level = (startLevel + (start.y - e2.y) / (view.height * 0.7f)).coerceIn(0f, 1f)
                 if (mode == 1) {
                     if (level < 0.03f) {
+                        savedPlayerBrightness = -1f
                         resetBrightnessToSystem()
                         showHud("☀  Brightness: Auto (Phone)")
                     } else {
-                        val clamped = level.coerceIn(0.05f, 1f)
+                        val clamped = level.coerceIn(0.02f, 1f)
                         applyPlayerBrightness(clamped)
                         showHud("☀  Brightness ${(clamped * 100).roundToInt()}%")
                     }
@@ -2443,10 +2408,6 @@ class MainActivity : ComponentActivity() {
             else -> maxOf(resMax, 255)
         }
         val min = if (raw >= resMin) resMin else 0
-        if (!brightnessRangeLogged) {
-            brightnessRangeLogged = true
-            Log.i(TAG, "brightness bounds raw=$raw resMin=$resMin resMax=$resMax used=$min..$max")
-        }
         return min to max
     }
 
@@ -2472,17 +2433,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyPlayerBrightness(level: Float) {
-        val clamped = level.coerceIn(0.05f, 1f)
-        if (Settings.System.canWrite(this)) {
-            val rawNow = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-            val (min, max) = brightnessBounds(rawNow)
-            val targetRaw = (min + (clamped * (max - min)).roundToInt()).coerceIn(min, max)
-            lastSelfBrightnessWriteMs = SystemClock.elapsedRealtime()
-            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, targetRaw)
-            resetBrightnessToSystem()
-        } else {
-            window.attributes = window.attributes.apply {
-                screenBrightness = clamped
+        val clamped = level.coerceIn(0.02f, 1f)
+        savedPlayerBrightness = clamped
+        val attrs = window.attributes
+        if (attrs.screenBrightness != clamped) {
+            attrs.screenBrightness = clamped
+            window.attributes = attrs
+        }
+    }
+
+    private fun restoreSavedPlayerBrightness() {
+        val target = savedPlayerBrightness
+        if (target >= 0.02f) {
+            val attrs = window.attributes
+            if (attrs.screenBrightness != target) {
+                attrs.screenBrightness = target
+                window.attributes = attrs
             }
         }
     }
@@ -2572,7 +2538,8 @@ class MainActivity : ComponentActivity() {
         dolbyWarnedUri = null
         resetBrightnessToSystem()
         requestedOrientation = defaultUiOrientation()
-        syncHdrDisplayState()
+        syncVideoOutput()
+        if (::videoController.isInitialized) root.post { videoController.forceRedraw() }
         startPcPollIfNeeded()
         if (!lastBrowserWasPc) library.refresh(hasVideoAccess(), hasAudioAccess())
     }
@@ -2843,6 +2810,7 @@ class MainActivity : ComponentActivity() {
 
     private fun minimize(animate: Boolean = true) {
         if (current == null || mini) return
+        hideKeyboard()
         if (::braveRotate.isInitialized) braveRotate.hide()
         setScreenLock(false)
         mini = true
@@ -2853,7 +2821,7 @@ class MainActivity : ComponentActivity() {
         pinchScale = 1f
         aspectOverride = null
         applyFitMode(false)
-        syncHdrDisplayState()
+        syncVideoOutput()
         backToLibrary.isEnabled = false
         statsPanel.removeCallbacks(updateStats)
         statsPanel.visibility = View.GONE
@@ -2931,6 +2899,7 @@ class MainActivity : ComponentActivity() {
         pcBrowser.visibility = View.GONE
         pcBrowser.alpha = 1f
         pcBrowser.setBottomSpace(0)
+        if (::pcConnect.isInitialized) pcConnect.stopCameraScanner()
         pcConnect.visibility = View.GONE
         pcConnect.alpha = 1f
         pcConnect.setBottomSpace(0)
@@ -2944,10 +2913,15 @@ class MainActivity : ComponentActivity() {
         view.translationX = 0f
         view.translationY = 0f
         view.layoutParams = FrameLayout.LayoutParams(-1, -1)
+        if (!isAudioOnlyItem && !isInPictureInPictureMode && current != null) {
+            restoreSavedPlayerBrightness()
+        }
     }
 
     private fun expand() {
         if (!mini || miniAnimating) return
+        hideKeyboard()
+        if (::pcConnect.isInitialized) pcConnect.stopCameraScanner()
         mini = false
         miniAnimating = true
         miniProgress.removeCallbacks(tickMiniProgress)
@@ -2988,7 +2962,8 @@ class MainActivity : ComponentActivity() {
                     enforceZOrder()
                     syncBackCallbacks()
                     requestedOrientation = manualOrientation ?: autoOrientationForCurrentMedia()
-                    syncHdrDisplayState()
+                    syncVideoOutput()
+                    if (!isAudioOnlyItem && !isInPictureInPictureMode) restoreSavedPlayerBrightness()
                     updatePip()
                 }
             })
@@ -3025,7 +3000,7 @@ class MainActivity : ComponentActivity() {
             lyricBar.removeCallbacks(tickLyrics)
             lyricBar.visibility = View.GONE
         }
-        syncHdrDisplayState()
+        syncVideoOutput()
         view.requestLayout()
     }
 
@@ -3089,7 +3064,7 @@ class MainActivity : ComponentActivity() {
                 view.useController = true
                 enforceZOrder()
                 syncBackCallbacks()
-                syncHdrDisplayState()
+                syncVideoOutput()
                 updatePip()
             }
         }
@@ -3105,7 +3080,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         audioOnly = false
         showVideo(true)
-        syncHdrDisplayState()
+        syncVideoOutput()
         if (current != null) view.visibility = View.VISIBLE
         updateKeepScreenOn()
         if (statsPanel.visibility == View.VISIBLE) {
@@ -3122,7 +3097,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT < 26) return false
         return try {
             val d = if (Build.VERSION.SDK_INT >= 30) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
-            d?.hdrCapabilities?.supportedHdrTypes?.isNotEmpty() == true
+            d?.hdrCapabilities?.supportedHdrTypes?.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) == true
         } catch (_: Exception) {
             false
         }
@@ -3132,7 +3107,7 @@ class MainActivity : ComponentActivity() {
         if (current == null || isAudioOnlyItem) {
             hdrAvailable = false
             stats.bitstreamHdr = null
-            syncHdrDisplayState()
+            syncVideoOutput()
             return
         }
         val vf = player.videoFormat
@@ -3156,73 +3131,126 @@ class MainActivity : ComponentActivity() {
         }
         hdrAvailable = detectedHdr != null
         stats.bitstreamHdr = detectedHdr
-        syncHdrDisplayState()
-        Log.i(
-            TAG,
-            "hdr state available=$hdrAvailable displayHdr=$displaySupportsHdr " +
-                "detected=$detectedHdr mode=${if (hdrModeEnabled && displaySupportsHdr) "HDR" else "SDR"}"
-        )
+        syncVideoOutput()
+        val vfNow = player.videoFormat
+        val isHdrVideo = !isAudioOnlyItem && vfNow != null && hdrAvailable
+        val colorKey = "${current}|${vfNow?.sampleMimeType}|${cTransfer}|${vfNow?.colorInfo?.colorSpace}|$detectedHdr|$isHdrVideo"
+        if (colorKey != lastLoggedTrackColorKey) {
+            lastLoggedTrackColorKey = colorKey
+            val peakHint = streamHdrInfo?.maxNits ?: 1000
+            Log.i(
+                TAG,
+                "track color: isHdrVideo=$isHdrVideo transfer=$cTransfer primaries=${vfNow?.colorInfo?.colorSpace ?: -1} " +
+                    "peakNits=$peakHint detected=$detectedHdr displayHdr=$displaySupportsHdr"
+            )
+        }
     }
 
-    /**
-     * Unified Mode A / Mode B HDR pipeline:
-     * - Mode A (Native HDR): fresh SurfaceView + MediaCodec direct + API 35+ SurfaceView.setDesiredHdrHeadroom(0f) + COLOR_MODE_HDR.
-     * - Mode B (Custom Shader SDR): fresh SurfaceView + warm EGL14/GLES31 shader thread (GL_EXT_YUV_target / OES + BT.2390) + headroom 1.0f + COLOR_MODE_DEFAULT.
-     * - Mini-Player, Home/Library, onPause, onStop, onDestroy: ALWAYS force headroom 1.0f + COLOR_MODE_DEFAULT (vivid SDR Home UI).
-     */
-    private fun syncHdrDisplayState() {
-        val effectiveHdr = hdrAvailable && displaySupportsHdr && !isAudioOnlyItem
-        val playbackVisible = current != null && !isAudioOnlyItem && !audioOnly && !isInPictureInPictureMode
-        val isFullscreen = playbackVisible && !mini
+    private fun screenPeakNits(): Float {
+        val d = if (Build.VERSION.SDK_INT >= 30) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+        val reported = d?.hdrCapabilities?.desiredMaxLuminance ?: 0f
+        return if (reported >= 400f) reported.coerceAtMost(4000f) else 1000f
+    }
 
-        val targetMode = when {
-            !playbackVisible -> ActiveRenderMode.MODE_A_NATIVE_SDR
-            // Mini-player over Home screen MUST use Mode B SDR tone-mapping with headroom locked to 1.0f
-            mini && (hdrAvailable || madvrSettings.outputMode == OutputMode.CUSTOM_SDR) -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
-            mini -> ActiveRenderMode.MODE_A_NATIVE_SDR
-            madvrSettings.outputMode == OutputMode.CUSTOM_SDR -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
-            madvrSettings.outputMode == OutputMode.NATIVE_HDR -> {
-                if (effectiveHdr) ActiveRenderMode.MODE_A_NATIVE_HDR else ActiveRenderMode.MODE_A_NATIVE_SDR
-            }
-            // OutputMode.AUTO (Smart Bypass)
-            effectiveHdr && hdrModeEnabled -> ActiveRenderMode.MODE_A_NATIVE_HDR
-            hdrAvailable -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
-            else -> ActiveRenderMode.MODE_A_NATIVE_SDR
+    private fun videoStatusLine(): String = when {
+        !::videoController.isInitialized || current == null || isAudioOnlyItem -> "No video playing"
+        else -> "Now: ${if (hdrAvailable) "HDR" else "SDR"} video -> ${videoController.activeBackend.label}"
+    }
+
+    private fun updateVideoStats() {
+        if (!::stats.isInitialized || !::videoController.isInitialized) return
+        val backend = videoController.activeBackend
+        val gl = backend != RenderBackend.DIRECT
+        val hdrOut = hdrAvailable && (backend == RenderBackend.GL_HDR ||
+            (backend == RenderBackend.DIRECT && wantsHdrOutput()))
+        stats.windowHdrMode = hdrOut
+        stats.renderModeLabel = backend.label
+        stats.shaderPathLabel = if (gl) {
+            videoController.shaderPath.label + if (videoController.computeAvailable) " + 64-bin" else ""
+        } else "bypassed"
+        stats.shaderOutputLabel = when {
+            hdrOut -> "HDR output"
+            hdrAvailable -> "HDR to SDR"
+            else -> "SDR"
         }
+        stats.toneMapLabel = when {
+            !gl -> "none (decoder output)"
+            backend == RenderBackend.GL_HDR -> "scene tone mapping to ${hdrPeakNits().toInt()} nits"
+            hdrAvailable -> "per-frame BT.2390 to SDR"
+            else -> "picture adjustments only"
+        }
+    }
 
-        val allowHdrHeadroom = isFullscreen && targetMode == ActiveRenderMode.MODE_A_NATIVE_HDR && effectiveHdr
+    /** Peak of the HDR picture: reference white (203 nits) times the headroom that was asked for. */
+    private fun hdrPeakNits(): Float =
+        (203f * outputHeadroom()).coerceAtMost(screenPeakNits())
+
+    /** The headroom asked for, limited to what the screen grants now (less at high brightness). */
+    private fun outputHeadroom(): Float {
+        val wanted = videoSettings.highlights.headroom
+        if (Build.VERSION.SDK_INT < 34) return wanted
+        val screen = display ?: return wanted
+        return if (screen.isHdrSdrRatioAvailable) screen.hdrSdrRatio.coerceIn(1f, wanted) else wanted
+    }
+
+    private var headroomListener: java.util.function.Consumer<android.view.Display>? = null
+
+    private fun watchHeadroom() {
+        if (Build.VERSION.SDK_INT < 34 || headroomListener != null) return
+        val screen = display ?: return
+        if (!screen.isHdrSdrRatioAvailable) return
+        val listener = java.util.function.Consumer<android.view.Display> {
+            if (::videoController.isInitialized) videoController.updateSettings(videoSettings, hdrPeakNits())
+        }
+        screen.registerHdrSdrRatioChangedListener(mainExecutor, listener)
+        headroomListener = listener
+    }
+
+    private fun wantsHdrOutput(): Boolean =
+        videoSettings.outputMode == OutputMode.HDR && displaySupportsHdr
+
+    /** Single entry point: picks the backend, then makes surface, window, button and stats match it. */
+    private fun syncVideoOutput() {
+        val hasVideo = current != null && !isAudioOnlyItem && !audioOnly && player.videoFormat != null
+        val isHdrVideo = hasVideo && hdrAvailable
         if (::videoController.isInitialized) {
             val meta = com.example.nordplayer.render.HdrColorMetadata.from(
                 format = player.videoFormat,
+                mediaFormat = lastCodecOutputMediaFormat,
                 bitstreamHint = streamHdrInfo,
                 detectedTag = streamDetectedHdr
             )
             videoController.updateMetadata(meta)
-            videoController.updateSettings(madvrSettings)
-            videoController.applyMode(targetMode, allowHdrHeadroom = allowHdrHeadroom)
+            videoController.updateSettings(videoSettings, hdrPeakNits())
+            val backend = chooseBackend(
+                RenderRequest(
+                    hasVideo = hasVideo,
+                    hdrContent = isHdrVideo,
+                    wantHdr = videoSettings.outputMode == OutputMode.HDR,
+                    screenHdr = displaySupportsHdr,
+                    settings = videoSettings,
+                    glWorks = videoController.glWorks,
+                    glHdrWorks = videoController.glHdrWorks
+                )
+            )
+            videoController.apply(backend, isMiniOverlay = mini)
             val vf = player.videoFormat
-            if (vf != null && vf.frameRate > 1f) {
-                videoController.updateFrameRateHint(vf.frameRate * playbackSpeed)
-            }
+            if (vf != null && vf.frameRate > 1f) videoController.updateFrameRateHint(vf.frameRate * playbackSpeed)
         }
-        applyWindowHdr(allowHdrHeadroom)
-        stats.windowHdrMode = allowHdrHeadroom
+        val hdrOut = isHdrVideo && wantsHdrOutput()
+        setWindowHdr(hdrOut && (activityResumed || isInPictureInPictureMode))
+        updateVideoStats()
 
-        if (current == null || (!hdrAvailable && madvrSettings.outputMode != OutputMode.CUSTOM_SDR)) {
-            hdrBtn.text = "SDR"
-            hdrBtn.setTextColor(Color.WHITE)
-            hdrBtn.alpha = 0.45f
-        } else {
-            val isModeB = targetMode == ActiveRenderMode.MODE_B_CUSTOM_SHADER
-            hdrBtn.text = when {
-                allowHdrHeadroom -> "HDR"
-                isModeB -> "SDR★"
-                else -> "SDR"
-            }
-            hdrBtn.setTextColor(if (allowHdrHeadroom || isModeB) ACCENT else Color.WHITE)
-            hdrBtn.alpha = 1f
-        }
+        showHdrButton(hasVideo, isHdrVideo, hdrOut)
         refreshSpecBar()
+    }
+
+    /** Always visible while a video is up; greyed out when the video is SDR only. */
+    private fun showHdrButton(hasVideo: Boolean, isHdrVideo: Boolean, hdrOut: Boolean) {
+        hdrBtn.visibility = if (hasVideo) View.VISIBLE else View.GONE
+        hdrBtn.text = if (hdrOut) "HDR" else "SDR"
+        hdrBtn.setTextColor(if (hdrOut) ACCENT else Color.rgb(210, 210, 220))
+        hdrBtn.alpha = if (isHdrVideo) 1f else 0.35f
     }
 
     private fun refreshSpecBar() {
@@ -3259,68 +3287,31 @@ class MainActivity : ComponentActivity() {
         specText.text = listOfNotNull(res, codecName, hdrTag, mbps).joinToString(" • ")
     }
 
-    private fun applyWindowHdr(enableHdr: Boolean) {
-        val on = enableHdr && current != null && !isAudioOnlyItem && !mini && hdrAvailable && displaySupportsHdr
-        if (lastAppliedWindowHdr == on) return
-        lastAppliedWindowHdr = on
-        if (::videoController.isInitialized) {
-            videoController.enforceHeadroom(on)
-        } else {
-            if (Build.VERSION.SDK_INT >= 26) {
-                val targetMode = if (on) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
-                if (window.colorMode != targetMode) window.colorMode = targetMode
-            }
-            if (Build.VERSION.SDK_INT >= 35) {
-                try {
-                    window.desiredHdrHeadroom = if (on) 0f else 1.0f
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
-    private fun toggleUiRotation() {
-        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val next = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-        else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        uiManualOrientation = next
-        requestedOrientation = next
-    }
-
-    private fun togglePlayerRotation() {
-        val currentlyLandscape =
-            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val next = if (currentlyLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
-        manualOrientation = next
-        pendingSensorZone = 0
-        lastSensorZone = 0
-        suppressSensorUntilMs = SystemClock.elapsedRealtime() + 1200L
-        requestedOrientation = next
-        layoutTopBarForOrientation(!currentlyLandscape)
-        showHud(if (currentlyLandscape) "Portrait" else "Landscape")
+    private fun setWindowHdr(on: Boolean) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val mode = if (on) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+        if (window.colorMode != mode) window.colorMode = mode
+        if (on) watchHeadroom()
+        val headroom = if (on) videoSettings.highlights.headroom else 0f
+        if (Build.VERSION.SDK_INT >= 35) window.desiredHdrHeadroom = headroom
+        if (::videoController.isInitialized) videoController.setHdrHeadroom(headroom)
     }
 
     private fun toggleHdrMode() {
-        if (!hdrAvailable || isAudioOnlyItem) {
-            OledToast.show(this, "This video is SDR only", OledToast.LENGTH_SHORT)
+        if (isAudioOnlyItem || player.videoFormat == null) return
+        if (!hdrAvailable) {
+            showHud("This video is SDR only")
             return
         }
         if (!displaySupportsHdr) {
-            OledToast.show(this, "This screen supports SDR only", OledToast.LENGTH_SHORT)
+            showHud("This screen has no HDR")
             return
         }
-        // Instant Mode A <-> Mode B swap (zero MediaCodec restart, preserves 400 MB buffer!)
-        val nextHdr = !(hdrModeEnabled && madvrSettings.outputMode != OutputMode.CUSTOM_SDR)
-        hdrModeEnabled = nextHdr
-        val nextOut = if (nextHdr) OutputMode.NATIVE_HDR else OutputMode.CUSTOM_SDR
-        madvrSettings = madvrSettings.copy(outputMode = nextOut)
-        MadvrSettings.save(this, madvrSettings)
-        syncHdrDisplayState()
-        showHud(if (nextHdr) "Mode A: Native HDR" else "Mode B: Custom Shader SDR")
+        val next = if (videoSettings.outputMode == OutputMode.HDR) OutputMode.SDR else OutputMode.HDR
+        videoSettings = videoSettings.copy(outputMode = next)
+        VideoSettings.save(this, videoSettings)
+        syncVideoOutput()
+        showHud(if (next == OutputMode.HDR) "HDR" else "SDR")
     }
 
     private fun rampAudioVolumeIn(durationMs: Long = 35L) {
@@ -3336,11 +3327,6 @@ class MainActivity : ComponentActivity() {
             }
             start()
         }
-    }
-
-    private fun reconfigureVideoForHdrMode() {
-        // Instant swap via VideoSurfaceController — no decoder restart!
-        syncHdrDisplayState()
     }
 
     private fun hasHardwareDecoder(mime: String): Boolean {
@@ -3788,7 +3774,7 @@ class MainActivity : ComponentActivity() {
                 wasMiniBeforePip = false
                 audioOnly = false
                 manualOrientation = null
-                applyWindowHdr(false)
+                setWindowHdr(false)
                 resetBrightnessToSystem()
                 miniProgress.removeCallbacks(tickMiniProgress)
                 view.useController = false
@@ -3859,6 +3845,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPcBrowserUi(resetToRoot: Boolean = false, refreshAfterReconnect: Boolean = false, host: String = pcHostName) {
+        hideKeyboard()
         lastBrowserWasPc = true
         pcConnect.stopCameraScanner()
         pcConnect.visibility = View.GONE
@@ -3884,6 +3871,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPcConnectUi(preScanned: List<DiscoveredPc> = emptyList()) {
+        hideKeyboard()
         if (::braveRotate.isInitialized) braveRotate.hide()
         pcBrowser.visibility = View.GONE
         pcConnect.visibility = View.VISIBLE
@@ -4359,16 +4347,10 @@ class MainActivity : ComponentActivity() {
                 dlg.dismiss()
                 showDisplayDialog()
             })
-            body.addView(sheetChoiceRow("Video / madVR Settings", madvrSettings.outputMode.label) {
+            body.addView(sheetChoiceRow("Picture Settings") {
                 dlg.dismiss()
                 showGlobalVideoSettingsDialog()
             })
-            if (hdrAvailable) {
-                body.addView(sheetChoiceRow("HDR / SDR Tone Map", hdrBtn.text.toString(), active = hdrModeEnabled) {
-                    toggleHdrMode()
-                    dlg.dismiss()
-                })
-            }
             body.addView(sheetChoiceRow("Playback Speed", speedBtn.text.toString(), active = playbackSpeed != 1f) {
                 dlg.dismiss()
                 showSpeedDialog()
@@ -4439,7 +4421,7 @@ class MainActivity : ComponentActivity() {
                 dlg.dismiss()
                 showDisplayDialog()
             })
-            body.addView(sheetChoiceRow("Video / madVR Settings", madvrSettings.outputMode.label) {
+            body.addView(sheetChoiceRow("Picture Settings") {
                 dlg.dismiss()
                 showGlobalVideoSettingsDialog()
             })
@@ -4507,6 +4489,7 @@ class MainActivity : ComponentActivity() {
     private fun play(uri: Uri) = play(uri, remoteName = null, remoteSize = -1L, keepQueue = false)
 
     private fun play(uri: Uri, remoteName: String?, remoteSize: Long, keepQueue: Boolean = false) {
+        hideKeyboard()
         val reqGen = ++playRequestGen
         current = uri
         val displayTitle = remoteName ?: nameOf(uri)
@@ -4551,7 +4534,6 @@ class MainActivity : ComponentActivity() {
         PlaybackService.attach(this, player)
         backToLibrary.isEnabled = true
         hdrMediaGen++
-        decoderOutputStillHdr = false
         baseMediaSource = null
         subtitleDataFactory = null
         attachedSubtitles.clear()
@@ -4565,30 +4547,18 @@ class MainActivity : ComponentActivity() {
         if (::videoController.isInitialized) {
             videoController.resetDynamicHistory()
             if (!isAudioOnlyItem) {
-                videoController.applyMode(
-                    target = when {
-                        mini && (hdrAvailable || madvrSettings.outputMode == OutputMode.CUSTOM_SDR) -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
-                        madvrSettings.outputMode == OutputMode.CUSTOM_SDR -> ActiveRenderMode.MODE_B_CUSTOM_SHADER
-                        else -> ActiveRenderMode.MODE_A_NATIVE_SDR
-                    },
-                    allowHdrHeadroom = false,
-                    forceRecreate = true
-                )
+                videoController.apply(RenderBackend.DIRECT, isMiniOverlay = mini, force = true)
             }
         }
         quality.text = "--"
         streamDetectedHdr = null
         streamHdrInfo = null
-        configuredCodecHdr = null
-        hdrTimingPending = false
+        lastCodecOutputMediaFormat = null
         hdrAvailable = false
-        hdrModeEnabled = true
         setScreenLock(false)
         setSpeed(1f, showNotice = false)
-        applyWindowHdr(false)
-        hdrBtn.text = "SDR"
-        hdrBtn.setTextColor(Color.WHITE)
-        hdrBtn.alpha = 0.45f
+        setWindowHdr(false)
+        hdrBtn.visibility = View.GONE
         stats.bitstreamHdr = null
         stats.windowHdrMode = false
         titleText.text = displayTitle
@@ -4603,7 +4573,7 @@ class MainActivity : ComponentActivity() {
         updateAudioOnlyUi()
         enforceZOrder()
         applySubtitleStyle()
-        syncHdrDisplayState()
+        syncVideoOutput()
         library.refreshQueueUi()
         val srcLabel = when {
             isRemote && uri.host == "127.0.0.1" -> "PC USB Bridge (${pcHostName.ifEmpty { "USB" }})"
@@ -5010,11 +4980,16 @@ class MainActivity : ComponentActivity() {
         val screenOn = getSystemService(PowerManager::class.java).isInteractive
         if (!isChangingConfigurations && (!isInPictureInPictureMode || !screenOn)) {
             showVideo(false)
-            applyWindowHdr(false)
+        }
+        if (!isInPictureInPictureMode || !screenOn) {
+            setWindowHdr(false)
         }
     }
 
     override fun onDestroy() {
+        setWindowHdr(false)
+        if (Build.VERSION.SDK_INT >= 34) headroomListener?.let { display?.unregisterHdrSdrRatioChangedListener(it) }
+        headroomListener = null
         audioRampAnimator?.cancel()
         statsPanel.removeCallbacks(updateStats)
         miniProgress.removeCallbacks(tickMiniProgress)

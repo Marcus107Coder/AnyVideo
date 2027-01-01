@@ -47,12 +47,10 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
     var sourceLabel = "Local file"
     var bitstreamHdr: String? = null
     var windowHdrMode = false
-    var renderModeLabel = "Mode A (Direct SDR)"
-    var shaderPathLabel = "None"
-    var shaderPresetLabel = "Medium"
-    var shaderLookLabel = "Balanced"
-    var shaderBitDepthLabel = "Auto"
-    var shaderTargetNits = 200
+    var renderModeLabel = "Direct (decoder to screen)"
+    var shaderOutputLabel = "SDR"
+    var shaderPathLabel = "bypassed"
+    var toneMapLabel = "none"
     var shaderLivePeakNits = 0f
     var fileSize = 0L
         private set
@@ -194,9 +192,9 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
             shaderLivePeakNits > 0f -> String.format(Locale.US, "%.0f nits (live)", shaderLivePeakNits)
             else -> "static/auto"
         }
-        kv("- Shader Path", "$shaderPathLabel  •  $shaderPresetLabel / $shaderLookLabel / $shaderBitDepthLabel", cyan)
+        kv("- Shader Path", "$shaderOutputLabel  •  $shaderPathLabel", cyan)
         out.append('\n')
-        kv("- Tone Map", "Target ${shaderTargetNits} nits  •  Peak: $peakText", cyan)
+        kv("- Tone Map", "$toneMapLabel  •  Peak: $peakText", cyan)
         out.append('\n')
         kv("- Render Device", glInfo.renderer, pink)
         out.append('\n')
@@ -224,7 +222,7 @@ class Stats(private val activity: Activity, private val player: ExoPlayer) {
         }
         val depth = if (color != null && color.lumaBitdepth > 0) "${color.lumaBitdepth}-bit" else if (bitstreamHdr != null) "10-bit" else "?"
         val hdrTag = if (bitstreamHdr != null || color?.colorTransfer == C.COLOR_TRANSFER_ST2084 || color?.colorTransfer == C.COLOR_TRANSFER_HLG) {
-            " • Mode: ${if (windowHdrMode) "HDR" else "SDR"}"
+            " • Profile: $shaderOutputLabel"
         } else ""
         kv("- Matrix / Transfer", "$matrix, $transfer$hdrTag", orange)
         out.append('\n')

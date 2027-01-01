@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Pass A: 64x36 GL_RGB10_A2 4-tap box downsample Fragment shader (PQ luma in .r)
  * - Pass B (Dispatch 1, 8x8 local / 8x5x1 groups): highp uint SSBO atomic histogram (NO float atomics, NO shared mem)
  * - glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
- * - Pass C (Dispatch 2, 1x1x1): 99.6th percentile peak + FALL + scene-cut snap + EMA 0.08 + zero bins
+ * - Pass C (Dispatch 2, 1x1x1): 99.9th percentile peak + FALL + scene-cut snap + EMA 0.08 + zero bins
  * - Optional 16-byte SSBO readback helper for Stats OSD (called max 1/sec ONLY while Stats OSD is open!)
  */
 class DynamicToneMapPass {
@@ -217,7 +217,7 @@ class DynamicToneMapPass {
         GLES31.glDispatchCompute(8, 5, 1)
         GLES31.glMemoryBarrier(GLES31.GL_SHADER_STORAGE_BARRIER_BIT)
 
-        // Pass C: Dispatch 2 (1x1x1) -> 99.6th percentile peak + FALL + scene-cut snap + EMA 0.08 + zero bins
+        // Pass C: Dispatch 2 (1x1x1) -> 99.9th percentile peak + FALL + scene-cut snap + EMA 0.08 + zero bins
         val resetFlag = if (resetPending.getAndSet(false)) 1 else 0
         GLES31.glUseProgram(resolveProg)
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, histSsbo)
@@ -436,7 +436,7 @@ void main() {
 }
 """
 
-    // Dispatch 2: 1x1x1 -> 99.6th percentile peak (subtitle-immune) + FALL + scene-cut snap + EMA 0.08 + zero bins
+    // Dispatch 2: 1x1x1 -> 99.9th percentile peak (subtitle-immune) + FALL + scene-cut snap + EMA 0.08 + zero bins
     private val RESOLVE_COMPUTE_SRC = """#version 310 es
 precision highp float;
 precision highp int;
@@ -448,7 +448,7 @@ layout(std430, binding = 0) buffer HistData {
 } hist;
 layout(std430, binding = 1) buffer DynamicStats {
     highp float smoothedPeakPq;
-    highp float smoothedFallPq;
+    highp float smoothedBrightPq;
     highp float activeRatio;
     highp uint resetHistory;
 } outStats;
@@ -458,12 +458,12 @@ void main() {
     highp uint total = hist.activeCount;
     highp float ratio = float(total) / (64.0 * 36.0);
     highp float curPeak = outStats.smoothedPeakPq;
-    highp float curFall = outStats.smoothedFallPq;
+    highp float curFall = outStats.smoothedBrightPq;
 
     if (total > 8u) {
         highp float avgPq = (float(hist.sumFixed) / 65535.0) / float(total);
-        // 99.6th percentile avoids tiny bright subtitles spiking the whole frame
-        highp uint threshold = max(uint(float(total) * 0.996), 1u);
+        // 99.9th percentile avoids tiny bright subtitles spiking the whole frame
+        highp uint threshold = max(uint(float(total) * 0.999), 1u);
         highp uint acc = 0u;
         highp uint peakBin = 63u;
         for (uint i = 0u; i < 64u; i++) {
@@ -474,7 +474,13 @@ void main() {
             }
         }
         highp float measuredPeak = (float(peakBin) + 0.5) / 64.0;
-        highp float measuredFall = clamp(avgPq, 0.0, 1.0);
+        highp uint brightCount = max(uint(float(total) * 0.90), 1u);
+        highp uint seen = 0u;
+        highp float measuredFall = avgPq;
+        for (uint i = 0u; i < 64u; i++) {
+            seen += hist.bins[i];
+            if (seen >= brightCount) { measuredFall = (float(i) + 0.5) / 64.0; break; }
+        }
 
         bool sceneCut = (uResetHistory != 0u) || (outStats.resetHistory != 0u)
             || (abs(measuredFall - curFall) > 0.12)
@@ -487,7 +493,7 @@ void main() {
             curFall = mix(curFall, measuredFall, 0.08);
         }
         outStats.smoothedPeakPq = curPeak;
-        outStats.smoothedFallPq = curFall;
+        outStats.smoothedBrightPq = curFall;
         outStats.activeRatio = ratio;
         outStats.resetHistory = 0u;
     } else if (uResetHistory != 0u) {

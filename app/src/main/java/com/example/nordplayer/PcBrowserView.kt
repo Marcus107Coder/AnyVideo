@@ -186,15 +186,44 @@ class PcBrowserView(
         )
     }
 
+    fun clearSearchFocus() {
+        searchBox.clearFocus()
+    }
+
+    private fun dismissKeyboard(v: View = searchBox) {
+        v.clearFocus()
+        val imm = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        try {
+            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+        } catch (_: Exception) {}
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                windowInsetsController?.hide(android.view.WindowInsets.Type.ime())
+            } catch (_: Exception) {}
+        }
+    }
+
     private var query = ""
     private val searchBox = android.widget.EditText(context).apply {
         hint = "Search this folder"
         textSize = 14f
         setSingleLine(true)
+        imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
         setTextColor(Color.WHITE)
         setHintTextColor(0x66FFFFFF)
         setPadding(dp(14), dp(9), dp(14), dp(9))
         background = rounded(0x14FFFFFF, 12, 0x33FFFFFF)
+        setOnEditorActionListener { _, actionId, event ->
+            val isEnter = event != null && event.keyCode == android.view.KeyEvent.KEYCODE_ENTER && event.action == android.view.KeyEvent.ACTION_DOWN
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
+                isEnter
+            ) {
+                dismissKeyboard(this)
+                true
+            } else false
+        }
         addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -312,6 +341,7 @@ class PcBrowserView(
     fun isDisconnected(): Boolean = disconnected
 
     private fun exitToLibrary() {
+        dismissKeyboard()
         navSeq.incrementAndGet()
         onClose()
     }
@@ -346,6 +376,7 @@ class PcBrowserView(
     }
 
     fun openRoot() {
+        dismissKeyboard()
         disconnected = false
         lastListing = null
         currentPath = null
@@ -355,6 +386,7 @@ class PcBrowserView(
 
     /** Returns true if it handled navigation; exits straight to library if PC Bridge disconnected. */
     fun navigateBack(): Boolean {
+        dismissKeyboard()
         val dir = currentPath
         if (dir == null || disconnected) {
             exitToLibrary()
@@ -692,6 +724,8 @@ class PcBrowserView(
     private fun promptNewFolder(parentDir: String) {
         val input = EditText(context).apply {
             hint = "Folder name"
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
             setTextColor(Color.WHITE)
             setHintTextColor(0x88FFFFFF.toInt())
         }
@@ -699,6 +733,7 @@ class PcBrowserView(
             .setTitle("New folder on PC")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
+                dismissKeyboard(input)
                 val name = input.text.toString().trim()
                 if (name.isEmpty()) return@setPositiveButton
                 thread {
@@ -710,8 +745,17 @@ class PcBrowserView(
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton("Cancel") { _, _ -> dismissKeyboard(input) }
+            .setOnDismissListener { dismissKeyboard(input) }
             .create()
+        input.setOnEditorActionListener { _, actionId, event ->
+            val isEnter = event != null && event.keyCode == android.view.KeyEvent.KEYCODE_ENTER && event.action == android.view.KeyEvent.ACTION_DOWN
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE || isEnter) {
+                dismissKeyboard(input)
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.performClick()
+                true
+            } else false
+        }
         dlg.show()
         styleOledDialog(dlg)
     }
@@ -719,12 +763,15 @@ class PcBrowserView(
     private fun promptRename(entry: PcEntry) {
         val input = EditText(context).apply {
             setText(entry.name)
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
             setTextColor(Color.WHITE)
         }
         val dlg = AlertDialog.Builder(context, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Rename")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
+                dismissKeyboard(input)
                 val newName = input.text.toString().trim()
                 if (newName.isEmpty() || newName == entry.name) return@setPositiveButton
                 thread {
@@ -736,8 +783,17 @@ class PcBrowserView(
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton("Cancel") { _, _ -> dismissKeyboard(input) }
+            .setOnDismissListener { dismissKeyboard(input) }
             .create()
+        input.setOnEditorActionListener { _, actionId, event ->
+            val isEnter = event != null && event.keyCode == android.view.KeyEvent.KEYCODE_ENTER && event.action == android.view.KeyEvent.ACTION_DOWN
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE || isEnter) {
+                dismissKeyboard(input)
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.performClick()
+                true
+            } else false
+        }
         dlg.show()
         styleOledDialog(dlg)
     }

@@ -68,7 +68,6 @@ data class ConnectedPcSession(
     val host: String,
     val modeLabel: String,
     val pcId: String = "",
-    val connectedAtMs: Long = System.currentTimeMillis(),
     val fallbackUrls: List<String> = emptyList()
 )
 

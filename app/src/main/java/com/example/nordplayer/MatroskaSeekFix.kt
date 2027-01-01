@@ -279,8 +279,6 @@ private fun analyzeMkvBytes(direct: File?, readBytes: (Long, Int) -> ByteArray):
     )
 }
 
-fun findSeekFix(context: Context, uri: Uri): List<Patch> = analyzeMkvSeek(context, uri).patches
-
 class HdrBitstreamInfo(
     val type: String, // "HDR10" or "HLG"
     val staticInfo: ByteArray?,
@@ -651,17 +649,6 @@ fun extractHdrInfoFromHevcInitData(initData: List<ByteArray>): HdrBitstreamInfo?
         )
     } catch (_: Exception) {
         null
-    }
-}
-
-fun extractMaxNitsFromCta861(bytes: ByteArray?): Int? {
-    if (bytes == null || bytes.size < 25) return null
-    val maxLum = (bytes[17].toInt() and 0xFF) or ((bytes[18].toInt() and 0xFF) shl 8)
-    val maxCll = (bytes[21].toInt() and 0xFF) or ((bytes[22].toInt() and 0xFF) shl 8)
-    return when {
-        maxCll in 400..10000 -> maxCll
-        maxLum in 400..10000 -> maxLum
-        else -> null
     }
 }
 

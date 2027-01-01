@@ -45,7 +45,8 @@
 ---
 
 ## Downloads
-- **Android APK (`v1.2` — Latest Tagged Release):** [`releases/AnyVideo-v1.2.apk`](releases/AnyVideo-v1.2.apk)
+- **Android APK (`v1.3` — Latest Prebuilt APK):** [`releases/AnyVideo-v1.3.apk`](releases/AnyVideo-v1.3.apk)
+- **Android APK (`v1.2`):** [`releases/AnyVideo-v1.2.apk`](releases/AnyVideo-v1.2.apk)
 - **Android APK (`v1.1`):** [`releases/AnyVideo-v1.1.apk`](releases/AnyVideo-v1.1.apk)
 - **Android APK (`v1.0` Legacy):** [`releases/AnyVideo-v1.0.apk`](releases/AnyVideo-v1.0.apk)
 - **Windows & Linux PC Bridge:** Available on the GitHub Releases page or inside [`pc-bridge/`](pc-bridge/).
@@ -53,21 +54,24 @@
 ---
 
 ## Using the PC Bridge (`pc-bridge/`)
-- **Windows:** Download **`AnyVideo-PC-Bridge-v1.2-win64.exe`** (or newer `v1.3` release once published) from Releases, or copy `pc-bridge/` and run **`Start-PC-Bridge.bat`** (requires Python + `pip install -r pc-bridge/requirements.txt`).
+- **Windows:** Download **`AnyVideo-PC-Bridge-v1.3-win64.exe`** from Releases, or copy `pc-bridge/` and run **`Start-PC-Bridge.bat`** (requires Python + `pip install -r pc-bridge/requirements.txt`).
 - **Linux:** Extract the Linux release archive and run `./linux/Start-PC-Bridge.sh` after `pip install -r requirements.txt`, or build a portable AppImage on Linux with `./linux/build_appimage.sh`.
 - **Connect from Android:** Open **AnyVideo** → tap the **PC** icon → either pick a scanned **USB Cable** / **Same Wi-Fi** PC and enter the 6-digit code, or tap **Scan QR code on PC** / paste the offline `AV2.` pairing token for **Different Wi-Fi / Remote Tunnel**.
 
 ---
 
 ## Building From Source
-Built with Android Gradle Plugin (`compileSdk 36`, `minSdk 26`, Java 17):
+Built with Android Gradle Plugin (`compileSdk 36`, `minSdk 26`, Java 17) using the bundled Gradle 8.13 wrapper:
 ```bash
-# Debug APK
-gradle assembleDebug
+# Linux / macOS
+./gradlew assembleDebug
+./gradlew assembleRelease
 
-# Signed Release APK (create git-ignored keystore.properties or set ANYVIDEO_KEYSTORE* env vars)
-gradle assembleRelease
+# Windows
+gradlew.bat assembleDebug
+gradlew.bat assembleRelease
 ```
+For signed release APKs, create a git-ignored `keystore.properties` or set `ANYVIDEO_KEYSTORE*` environment variables.
 
 ## License
 Open-source under GNU GPL-3.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
